@@ -1,8 +1,8 @@
 diff --git a/src/transports/janus_websockets.c b/src/transports/janus_websockets.c
-index c772133..2549124 100644
+index 6c10822f..3220c7d3 100644
 --- a/src/transports/janus_websockets.c
 +++ b/src/transports/janus_websockets.c
-@@ -485,10 +485,14 @@ static struct lws_vhost* janus_websockets_create_ws_server(
+@@ -488,10 +488,14 @@ static struct lws_vhost* janus_websockets_create_ws_server(
  #endif
  	info.protocols = ws_protocols;
  	info.extensions = NULL;

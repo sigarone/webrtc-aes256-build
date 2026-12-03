@@ -1,5 +1,5 @@
 diff --git a/src/dtls.c b/src/dtls.c
-index 2c6b4e0..e4e187e 100644
+index 774ae6e7..8f0e3267 100644
 --- a/src/dtls.c
 +++ b/src/dtls.c
 @@ -109,6 +109,12 @@ gboolean janus_is_dtls(char *buf) {

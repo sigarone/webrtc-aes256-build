@@ -1,5 +1,5 @@
 diff --git a/src/apierror.c b/src/apierror.c
-index 10f2673..da4194a 100644
+index 10f26739..da4194a9 100644
 --- a/src/apierror.c
 +++ b/src/apierror.c
 @@ -54,6 +54,8 @@ const char *janus_get_api_error(int error) {
@@ -12,7 +12,7 @@ index 10f2673..da4194a 100644
  			return "Unknown error";
  	}
 diff --git a/src/apierror.h b/src/apierror.h
-index 55eee13..4be04cd 100644
+index 55eee133..4be04cd4 100644
 --- a/src/apierror.h
 +++ b/src/apierror.h
 @@ -66,6 +66,8 @@
@@ -25,7 +25,7 @@ index 55eee13..4be04cd 100644
  
  /*! \brief Helper method to get a string representation of an API error code
 diff --git a/src/janus.c b/src/janus.c
-index 8fc10b7..902bf13 100644
+index 751acf76..5497c902 100644
 --- a/src/janus.c
 +++ b/src/janus.c
 @@ -300,6 +300,53 @@ static uint reclaim_session_timeout = DEFAULT_RECLAIM_SESSION_TIMEOUT;
@@ -82,7 +82,7 @@ index 8fc10b7..902bf13 100644
  /* We don't hold (trickle) candidates indefinitely either: by default, we
   * only store them for 45 seconds. After that, they're discarded, in order
   * to avoid leaks or orphaned media details. This means that, if for instance
-@@ -345,6 +392,7 @@ static json_t *janus_info(const char *transaction) {
+@@ -349,6 +396,7 @@ static json_t *janus_info(const char *transaction) {
  	json_object_set_new(info, "accepting-new-sessions", accept_new_sessions ? json_true() : json_false());
  	json_object_set_new(info, "session-timeout", json_integer(global_session_timeout));
  	json_object_set_new(info, "reclaim-session-timeout", json_integer(reclaim_session_timeout));
@@ -90,7 +90,7 @@ index 8fc10b7..902bf13 100644
  	json_object_set_new(info, "candidates-timeout", json_integer(candidates_timeout));
  	json_object_set_new(info, "server-name", json_string(server_name ? server_name : JANUS_SERVER_NAME));
  	/* qjanus: the info reply is served to unauthenticated peers: no addresses, no build details */
-@@ -662,6 +710,7 @@ static void janus_session_free(const janus_refcount *session_ref) {
+@@ -666,6 +714,7 @@ static void janus_session_free(const janus_refcount *session_ref) {
  		janus_request_destroy(session->source);
  		session->source = NULL;
  	}
@@ -98,7 +98,7 @@ index 8fc10b7..902bf13 100644
  	janus_mutex_destroy(&session->mutex);
  	g_free(session);
  }
-@@ -764,7 +813,7 @@ static gboolean janus_status_sessions(gpointer user_data) {
+@@ -768,7 +817,7 @@ static gboolean janus_status_sessions(gpointer user_data) {
  	return TRUE;
  }
  
@@ -107,7 +107,7 @@ index 8fc10b7..902bf13 100644
  	janus_session *session = NULL;
  	if(session_id == 0) {
  		while(session_id == 0) {
-@@ -789,6 +838,9 @@ janus_session *janus_session_create(guint64 session_id) {
+@@ -793,6 +842,9 @@ janus_session *janus_session_create(guint64 session_id) {
  	session->last_activity = janus_get_monotonic_time();
  	session->transport_gone_time = 0;
  	session->ice_handles = NULL;
@@ -117,7 +117,7 @@ index 8fc10b7..902bf13 100644
  	janus_mutex_init(&session->mutex);
  	janus_mutex_lock(&sessions_mutex);
  	g_hash_table_insert(sessions, janus_uint64_dup(session->session_id), session);
-@@ -834,6 +886,10 @@ gint janus_session_destroy(janus_session *session) {
+@@ -838,6 +890,10 @@ gint janus_session_destroy(janus_session *session) {
  	JANUS_LOG(LOG_INFO, "Destroying session %"SCNu64"; %p\n", session_id, session);
  	if(!g_atomic_int_compare_and_exchange(&session->destroyed, 0, 1))
  		return 0;
@@ -128,7 +128,7 @@ index 8fc10b7..902bf13 100644
  	janus_session_handles_clear(session);
  	/* The session will actually be destroyed when the counter gets to 0 */
  	janus_refcount_decrease(&session->ref);
-@@ -1134,9 +1190,29 @@ int janus_process_incoming_request(janus_request *request) {
+@@ -1146,9 +1202,29 @@ int janus_process_incoming_request(janus_request *request) {
  			}
  		}
  
@@ -159,7 +159,7 @@ index 8fc10b7..902bf13 100644
  			ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Memory error");
  			goto jsondone;
  		}
-@@ -5069,6 +5145,17 @@ gint main(int argc, char *argv[]) {
+@@ -5097,6 +5173,17 @@ gint main(int argc, char *argv[]) {
  		}
  	}
  
@@ -177,7 +177,7 @@ index 8fc10b7..902bf13 100644
  	/* Check if a custom reclaim session timeout value was specified */
  	item = janus_config_get(config, config_general, janus_config_type_item, "reclaim_session_timeout");
  	if(item && item->value) {
-@@ -5535,6 +5622,7 @@ gint main(int argc, char *argv[]) {
+@@ -5575,6 +5662,7 @@ gint main(int argc, char *argv[]) {
  
  	/* Sessions */
  	sessions = g_hash_table_new_full(g_int64_hash, g_int64_equal, (GDestroyNotify)g_free, NULL);
@@ -186,7 +186,7 @@ index 8fc10b7..902bf13 100644
  	sessions_watchdog_context = g_main_context_new();
  	GMainLoop *watchdog_loop = g_main_loop_new(sessions_watchdog_context, FALSE);
 diff --git a/src/janus.h b/src/janus.h
-index 46cc227..cf3f389 100644
+index 46cc227a..cf3f3892 100644
 --- a/src/janus.h
 +++ b/src/janus.h
 @@ -48,6 +48,8 @@ typedef struct janus_session {

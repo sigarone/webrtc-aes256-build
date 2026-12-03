@@ -1,6 +1,20 @@
+diff --git a/src/janus.c b/src/janus.c
+index 8b308020..e264bb5a 100644
+--- a/src/janus.c
++++ b/src/janus.c
+@@ -1268,7 +1268,8 @@ int janus_process_incoming_request(janus_request *request) {
+ 			if(token != NULL) {
+ 				token_value = json_string_value(token);
+ 				if(token_value && !janus_auth_check_plugin(token_value, plugin_t)) {
+-					JANUS_LOG(LOG_ERR, "Token '%s' can't access plugin '%s'\n", token_value, plugin_text);
++					/* qjanus: a signed token is a bearer credential, it is never logged */
++					JANUS_LOG(LOG_ERR, "The token of this request can't access plugin '%s'\n", plugin_text);
+ 					ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNAUTHORIZED_PLUGIN, "Provided token can't access plugin '%s'", plugin_text);
+ 					goto jsondone;
+ 				}
 diff --git a/src/log-scrub.h b/src/log-scrub.h
 new file mode 100644
-index 0000000..1de0a3e
+index 00000000..1de0a3e2
 --- /dev/null
 +++ b/src/log-scrub.h
 @@ -0,0 +1,119 @@
@@ -124,7 +138,7 @@ index 0000000..1de0a3e
 +
 +#endif
 diff --git a/src/log.c b/src/log.c
-index 3f07616..8a8357a 100644
+index b633fe32..f6c91dbf 100644
 --- a/src/log.c
 +++ b/src/log.c
 @@ -20,6 +20,7 @@
@@ -135,26 +149,12 @@ index 3f07616..8a8357a 100644
  
  #define THREAD_NAME "log"
  
-@@ -150,6 +151,8 @@ void janus_vprintf(const char *format, ...) {
- 	va_end(ap);
- 	if(len < 0 || str == NULL)
+@@ -152,6 +153,8 @@ void janus_vprintf(const char *format, ...) {
+ 		g_free(str);
  		return;
+ 	}
 +	/* qjanus: never let identifiers, addresses or fingerprints reach the logs */
 +	janus_log_scrub(str);
  	/* Queue the new log buffer */
  	janus_log_buffer *b = g_malloc(sizeof(janus_log_buffer));
  	b->timestamp = janus_get_real_time();
-diff --git a/src/janus.c b/src/janus.c
-index 028ffe4..5a039d7 100644
---- a/src/janus.c
-+++ b/src/janus.c
-@@ -1256,7 +1256,8 @@ int janus_process_incoming_request(janus_request *request) {
- 			if(token != NULL) {
- 				token_value = json_string_value(token);
- 				if(token_value && !janus_auth_check_plugin(token_value, plugin_t)) {
--					JANUS_LOG(LOG_ERR, "Token '%s' can't access plugin '%s'\n", token_value, plugin_text);
-+					/* qjanus: a signed token is a bearer credential, it is never logged */
-+					JANUS_LOG(LOG_ERR, "The token of this request can't access plugin '%s'\n", plugin_text);
- 					ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNAUTHORIZED_PLUGIN, "Provided token can't access plugin '%s'", plugin_text);
- 					goto jsondone;
- 				}

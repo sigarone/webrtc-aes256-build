@@ -107,7 +107,7 @@ stop_janus() { kill -INT "$JPID" 2> /dev/null || true; wait "$JPID" 2> /dev/null
 
 run_janus /tmp/node/etc /tmp/node/janus.log
 jq -c '{name,version_string,plugins:(.plugins|keys),transports:(.transports|keys),data_channels,"ice-lite","ice-tcp",ipv6,"dtls-mtu","session-timeout","reclaim-session-timeout","min-nack-queue","twcc-period","auth_token","api_secret",dependencies}' /tmp/node/info.json
-jq -e '.version_string == "1.4.2"' /tmp/node/info.json > /dev/null || fail "version"
+jq -e '.version_string == "1.4.5"' /tmp/node/info.json > /dev/null || fail "version"
 jq -e '(.plugins | keys) == ["janus.plugin.videoroom"]' /tmp/node/info.json > /dev/null || fail "plugin set"
 jq -e '(.transports | keys) == ["janus.transport.http","janus.transport.websockets"]' /tmp/node/info.json > /dev/null || fail "transport set"
 jq -e '.data_channels == false and .["ice-lite"] == true and .["ice-tcp"] == false and .ipv6 == true' /tmp/node/info.json > /dev/null || fail "ice/data-channel flags"
@@ -133,8 +133,8 @@ sed -i 's/hide_dependencies = true/hide_dependencies = false/; s#/tmp/node/etc#/
 run_janus /tmp/node/etc2 /tmp/node/janus2.log
 jq -c .dependencies /tmp/node/info.json
 jq -e '.dependencies.crypto | test("BoringSSL")' /tmp/node/info.json > /dev/null || fail "crypto library is not BoringSSL"
-jq -e '.dependencies.libsrtp | test("2\\.8\\.1")' /tmp/node/info.json > /dev/null || fail "libsrtp is not 2.8.1"
+jq -e '.dependencies.libsrtp | test("2\\.8\\.2")' /tmp/node/info.json > /dev/null || fail "libsrtp is not 2.8.2"
 jq -e '.dependencies.libnice | test("0\\.1\\.24")' /tmp/node/info.json > /dev/null || fail "libnice is not 0.1.24"
-ok "dependencies: BoringSSL, libsrtp 2.8.1, libnice 0.1.24"
+ok "dependencies: BoringSSL, libsrtp 2.8.2, libnice 0.1.24"
 stop_janus
 echo "check-tarball: all checks passed"

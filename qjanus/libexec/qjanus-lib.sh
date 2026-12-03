@@ -48,7 +48,7 @@ qjanus_check_http_bind() {
 # peer (privacy, and a candidate that can never work). qjanus therefore names ONE interface, the one
 # that carries the public address (QJANUS_ICE_ENFORCE_IFACE), rendered as ice_enforce_list; IPv4 and
 # IPv6 of that interface are offered, nothing else.
-# Janus v1.4.2 matches the name by PREFIX (an enforced "eth0" also takes "eth0.100") and, while an
+# Janus v1.4.5 matches the name by PREFIX (an enforced "eth0" also takes "eth0.100") and, while an
 # enforce list is set, never looks at the ignore list for interface names (it only discards candidate
 # addresses that start with an entry): the ignore list below is belt and braces for the day the
 # enforce list is empty, and the checks here are what makes the enforce list safe to rely on.

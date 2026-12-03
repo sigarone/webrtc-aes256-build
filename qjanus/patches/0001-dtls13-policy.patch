@@ -1,5 +1,5 @@
 diff --git a/src/dtls.c b/src/dtls.c
-index 2020e01..2c6b4e0 100644
+index 0968bfd6..774ae6e7 100644
 --- a/src/dtls.c
 +++ b/src/dtls.c
 @@ -101,6 +101,39 @@ gboolean janus_is_dtls(char *buf) {
@@ -42,7 +42,7 @@ index 2020e01..2c6b4e0 100644
  /* DTLS stuff */
  #define DTLS_DEFAULT_CIPHERS	"DEFAULT:!NULL:!aNULL:!SHA256:!SHA384:!aECDH:!AESGCM+AES256:!aPSK"
  static const char *dtls_ciphers = DTLS_DEFAULT_CIPHERS;
-@@ -438,12 +471,16 @@ gint janus_dtls_srtp_init(const char *server_pem, const char *server_key, const
+@@ -443,12 +476,16 @@ gint janus_dtls_srtp_init(const char *server_pem, const char *server_key, const
  		return -1;
  	}
  	SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, janus_dtls_verify_callback);
@@ -65,7 +65,7 @@ index 2020e01..2c6b4e0 100644
  
  	if(!server_pem && !server_key) {
  		JANUS_LOG(LOG_INFO, "No cert/key specified, autogenerating some...\n");
-@@ -485,13 +522,21 @@ gint janus_dtls_srtp_init(const char *server_pem, const char *server_key, const
+@@ -490,13 +527,21 @@ gint janus_dtls_srtp_init(const char *server_pem, const char *server_key, const
  		lfp += 3;
  	}
  	*(lfp-1) = 0;
@@ -88,10 +88,20 @@ index 2020e01..2c6b4e0 100644
  
  	if(janus_dtls_bio_agent_init() < 0) {
  		JANUS_LOG(LOG_FATAL, "Error initializing BIO agent\n");
-@@ -630,8 +675,23 @@ janus_dtls_srtp *janus_dtls_srtp_create(void *ice_pc, janus_dtls_role role) {
+@@ -646,20 +691,23 @@ janus_dtls_srtp *janus_dtls_srtp_create(void *ice_pc, janus_dtls_role role) {
  	int grp_list[1] = { NID_X9_62_prime256v1 };
  	SSL_set1_groups(dtls->ssl, grp_list, 1);
  #endif
+-#if defined(HAVE_BORINGSSL) && defined(SSL_GROUP_X25519_MLKEM768)
+-	if(dtls_pqc_enabled) {
+-		const uint16_t pqc_grp_list[] = { SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519,
+-			SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1 };
+-		if(!SSL_set1_group_ids(dtls->ssl, pqc_grp_list, sizeof(pqc_grp_list)/sizeof(pqc_grp_list[0]))) {
+-			JANUS_LOG(LOG_ERR, "[%"SCNu64"]   Error setting DTLS groups! (%s)\n",
+-				handle->handle_id, ERR_reason_error_string(ERR_get_error()));
+-			janus_refcount_decrease(&dtls->ref);
+-			return NULL;
+-		}
 +	/* In BoringSSL SSL_set_tmp_ecdh() above restricts the groups to P-256:
 +	 * replace that list */
 +	if(!SSL_set1_group_ids(dtls->ssl, janus_dtls_groups, G_N_ELEMENTS(janus_dtls_groups))) {
@@ -99,7 +109,8 @@ index 2020e01..2c6b4e0 100644
 +			handle->handle_id, ERR_reason_error_string(ERR_get_error()));
 +		janus_refcount_decrease(&dtls->ref);
 +		return NULL;
-+	}
+ 	}
+-#endif
  	const long flags = SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_COMPRESSION | SSL_OP_SINGLE_ECDH_USE;
  	SSL_set_options(dtls->ssl, flags);
 +	/* The compliance policy has to be the last configuration call */
@@ -112,7 +123,7 @@ index 2020e01..2c6b4e0 100644
  #ifdef HAVE_DTLS_SETTIMEOUT
  	JANUS_LOG(LOG_VERB, "[%"SCNu64"]   Setting DTLS initial timeout: %"SCNu16"ms\n", handle->handle_id, dtls_timeout_base);
  	DTLSv1_set_initial_timeout_duration(dtls->ssl, dtls_timeout_base);
-@@ -734,6 +794,10 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
+@@ -789,6 +837,10 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
  			char error[200];
  			ERR_error_string_n(ERR_get_error(), error, 200);
  			JANUS_LOG(LOG_ERR, "[%"SCNu64"] Handshake error: %s\n", handle->handle_id, error);
@@ -123,10 +134,10 @@ index 2020e01..2c6b4e0 100644
  			return;
  		}
  	}
-@@ -762,6 +826,16 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
+@@ -825,6 +877,16 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
  #endif
- 	} else {
- 		JANUS_LOG(LOG_VERB, "[%"SCNu64"] DTLS established, yay!\n", handle->handle_id);
+ 		JANUS_LOG(LOG_VERB, "[%"SCNu64"] DTLS established (%s, %s)\n", handle->handle_id,
+ 			SSL_get_version(dtls->ssl), group ? group : "unknown group");
 +		if(!janus_dtls_policy_ok(dtls, handle->handle_id)) {
 +			/* Negotiated something weaker than DTLS 1.3 + X25519MLKEM768 +
 +			 * AES-256-GCM + AEAD_AES_256_GCM: no SRTP keys, tear it down */
@@ -140,7 +151,7 @@ index 2020e01..2c6b4e0 100644
  		/* Check the remote fingerprint */
  		X509 *rcert = SSL_get_peer_certificate(dtls->ssl);
  		if(!rcert) {
-@@ -787,8 +861,9 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
+@@ -850,8 +912,9 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
  				rfp += 3;
  			}
  			*(rfp-1) = 0;
@@ -152,7 +163,7 @@ index 2020e01..2c6b4e0 100644
  			if(!strcasecmp(remote_fingerprint, pc->remote_fingerprint ? pc->remote_fingerprint : "(none)")) {
  				JANUS_LOG(LOG_VERB, "[%"SCNu64"]  Fingerprint is a match!\n", handle->handle_id);
  				dtls->dtls_state = JANUS_DTLS_STATE_CONNECTED;
-@@ -797,7 +872,7 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
+@@ -860,7 +923,7 @@ void janus_dtls_srtp_incoming_msg(janus_dtls_srtp *dtls, char *buf, uint16_t len
  				janus_dtls_notify_state_change(dtls);
  			} else {
  				/* FIXME NOT a match! MITM? */
@@ -161,15 +172,14 @@ index 2020e01..2c6b4e0 100644
  				dtls->dtls_state = JANUS_DTLS_STATE_FAILED;
  				/* Notify event handlers */
  				janus_dtls_notify_state_change(dtls);
-@@ -1110,11 +1185,20 @@ gboolean janus_dtls_retry(gpointer stack) {
+@@ -1172,9 +1235,21 @@ gboolean janus_dtls_retry(gpointer stack) {
+ 		goto stoptimer;
  	if(janus_flags_is_set(&handle->webrtc_flags, JANUS_ICE_HANDLE_WEBRTC_STOP))
  		goto stoptimer;
- 	if(dtls->dtls_state == JANUS_DTLS_STATE_CONNECTED) {
--		JANUS_LOG(LOG_VERB, "[%"SCNu64"] DTLS already set up, disabling retransmission timer!\n", handle->handle_id);
--		goto stoptimer;
--	}
--	if(janus_get_monotonic_time() - dtls->dtls_started >= 20*G_USEC_PER_SEC) {
+-	if(dtls->dtls_state != JANUS_DTLS_STATE_CONNECTED &&
+-			janus_get_monotonic_time() - dtls->dtls_started >= 20*G_USEC_PER_SEC) {
 -		/* FIXME Should we really give up after 20 seconds waiting for DTLS? */
++	if(dtls->dtls_state == JANUS_DTLS_STATE_CONNECTED) {
 +		/* DTLS 1.3 (BoringSSL): the ACK of the peer's last flight, or our own
 +		 * final flight's retransmission, may still be pending after the
 +		 * handshake: keep servicing the timers until the handshake is idle
@@ -187,7 +197,20 @@ index 2020e01..2c6b4e0 100644
  		JANUS_LOG(LOG_ERR, "[%"SCNu64"] DTLS taking too much time for component %d in stream %d...\n",
  			handle->handle_id, pc->component_id, pc->stream_id);
  		janus_ice_webrtc_hangup(handle, "DTLS timeout");
-@@ -1129,7 +1213,8 @@ gboolean janus_dtls_retry(gpointer stack) {
+@@ -1182,12 +1257,6 @@ gboolean janus_dtls_retry(gpointer stack) {
+ 	}
+ 	struct timeval timeout = {0};
+ 	if(DTLSv1_get_timeout(dtls->ssl, &timeout) == 0) {
+-		if(dtls->dtls_state == JANUS_DTLS_STATE_CONNECTED) {
+-			/* With DTLS 1.3 the handshake may be done before our last flight
+-			 * has been ACKed, so we only stop when no timer is pending anymore */
+-			JANUS_LOG(LOG_VERB, "[%"SCNu64"] DTLS already set up, disabling retransmission timer!\n", handle->handle_id);
+-			goto stoptimer;
+-		}
+ 		/* failed to get timeout. try again on next iter */
+ 		return TRUE;
+ 	}
+@@ -1195,7 +1264,8 @@ gboolean janus_dtls_retry(gpointer stack) {
  	JANUS_LOG(LOG_HUGE, "[%"SCNu64"] DTLSv1_get_timeout: %"SCNu64"\n", handle->handle_id, timeout_value);
  	if(timeout_value == 0) {
  		dtls->retransmissions++;

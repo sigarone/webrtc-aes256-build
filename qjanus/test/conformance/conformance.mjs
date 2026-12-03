@@ -78,7 +78,7 @@ await check('info answers without a token: version, VideoRoom + HTTP + WebSocket
   shape('info', { method: 'GET', path: '/janus/info' }, json);
   assert.equal(status, 200);
   assert.equal(json.janus, 'server_info');
-  assert.equal(json.version_string, '1.4.2');
+  assert.equal(json.version_string, '1.4.5');
   assert.deepEqual(Object.keys(json.plugins).sort(), [PLUGIN]);
   assert.deepEqual(Object.keys(json.transports).sort(), ['janus.transport.http', 'janus.transport.websockets']);
   assert.deepEqual(Object.keys(json.events), []);
