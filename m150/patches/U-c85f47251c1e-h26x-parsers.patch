@@ -1,0 +1,326 @@
+Upstream: webrtc c85f47251c1ed02e7e56fcac4698b92f09cbeb81
+Subject: Fix potential OOB accesses in H26x parsers
+
+diff --git a/common_video/h264/h264_common.h b/common_video/h264/h264_common.h
+index 932fb54604..b900c8cf5f 100644
+--- a/common_video/h264/h264_common.h
++++ b/common_video/h264/h264_common.h
+@@ -25,17 +25,23 @@ namespace webrtc {
+ namespace H264 {
+ // The size of a full NALU start sequence {0 0 0 1}, used for the first NALU
+ // of an access unit, and for SPS and PPS blocks.
+-const size_t kNaluLongStartSequenceSize = 4;
++inline constexpr size_t kNaluLongStartSequenceSize = 4;
+ 
+ // The size of a shortened NALU start sequence {0 0 1}, that may be used if
+ // not the first NALU of an access unit or an SPS or PPS block.
+-const size_t kNaluShortStartSequenceSize = 3;
++inline constexpr size_t kNaluShortStartSequenceSize = 3;
+ 
+ // The size of the NALU type byte (1).
+-const size_t kNaluTypeSize = 1;
++inline constexpr size_t kNaluTypeSize = 1;
+ 
+ // Maximum reference index for reference pictures.
+-constexpr int kMaxReferenceIndex = 31;
++inline constexpr int kMaxReferenceIndex = 31;
++
++// Maximum SPS ID allowed by H.264 spec (Table 7-1 / 7.4.2.1.1).
++inline constexpr int kMaxSpsId = 31;
++
++// Maximum PPS ID allowed by H.264 spec (Table 7-1 / 7.4.2.2).
++inline constexpr int kMaxPpsId = 255;
+ 
+ enum NaluType : uint8_t {
+   kSlice = 1,
+diff --git a/common_video/h264/pps_parser.cc b/common_video/h264/pps_parser.cc
+index 2ecfaa55a1..7dfc4e886e 100644
+--- a/common_video/h264/pps_parser.cc
++++ b/common_video/h264/pps_parser.cc
+@@ -49,9 +49,15 @@ bool PpsParser::ParsePpsIds(std::span<const uint8_t> data,
+   // section 7.3.1 of the H.264 standard.
+   std::vector<uint8_t> unpacked_buffer = H264::ParseRbsp(data);
+   BitstreamReader reader(unpacked_buffer);
+-  *pps_id = reader.ReadExponentialGolomb();
+-  *sps_id = reader.ReadExponentialGolomb();
+-  return reader.Ok();
++  uint32_t parsed_pps_id = reader.ReadExponentialGolomb();
++  uint32_t parsed_sps_id = reader.ReadExponentialGolomb();
++  if (!reader.Ok() || parsed_pps_id > H264::kMaxPpsId ||
++      parsed_sps_id > H264::kMaxSpsId) {
++    return false;
++  }
++  *pps_id = parsed_pps_id;
++  *sps_id = parsed_sps_id;
++  return true;
+ }
+ 
+ std::optional<PpsParser::SliceHeader> PpsParser::ParseSliceHeader(
+@@ -69,7 +75,8 @@ std::optional<PpsParser::SliceHeader> PpsParser::ParseSliceHeader(
+ 
+   // The rest of the slice header requires information from the SPS to parse.
+ 
+-  if (!slice_reader.Ok()) {
++  if (!slice_reader.Ok() ||
++      slice_header.pic_parameter_set_id > H264::kMaxPpsId) {
+     return std::nullopt;
+   }
+   return slice_header;
+@@ -81,6 +88,10 @@ std::optional<PpsParser::PpsState> PpsParser::ParseInternal(
+   PpsState pps;
+   pps.id = reader.ReadExponentialGolomb();
+   pps.sps_id = reader.ReadExponentialGolomb();
++  if (!reader.Ok() || pps.id > H264::kMaxPpsId ||
++      pps.sps_id > H264::kMaxSpsId) {
++    return std::nullopt;
++  }
+ 
+   // entropy_coding_mode_flag: u(1)
+   pps.entropy_coding_mode_flag = reader.Read<bool>();
+diff --git a/common_video/h264/pps_parser_unittest.cc b/common_video/h264/pps_parser_unittest.cc
+index 8bf1117bf5..ee27a8908e 100644
+--- a/common_video/h264/pps_parser_unittest.cc
++++ b/common_video/h264/pps_parser_unittest.cc
+@@ -242,4 +242,46 @@ TEST_F(PpsParserTest, ParseSliceHeader) {
+   }
+ }
+ 
++TEST_F(PpsParserTest, ParsePpsIdsInvalid) {
++  uint32_t pps_id;
++  uint32_t sps_id;
++
++  // Valid pps_id=255, sps_id=31
++  buffer_.Clear();
++  generated_pps_.id = 255;
++  generated_pps_.sps_id = 31;
++  WritePps(generated_pps_, 0, 1, 0, &buffer_);
++  EXPECT_TRUE(PpsParser::ParsePpsIds(buffer_, &pps_id, &sps_id));
++
++  // Invalid pps_id=256
++  buffer_.Clear();
++  generated_pps_.id = 256;
++  generated_pps_.sps_id = 0;
++  WritePps(generated_pps_, 0, 1, 0, &buffer_);
++  EXPECT_FALSE(PpsParser::ParsePpsIds(buffer_, &pps_id, &sps_id));
++
++  // Invalid sps_id=32
++  buffer_.Clear();
++  generated_pps_.id = 0;
++  generated_pps_.sps_id = 32;
++  WritePps(generated_pps_, 0, 1, 0, &buffer_);
++  EXPECT_FALSE(PpsParser::ParsePpsIds(buffer_, &pps_id, &sps_id));
++}
++
++TEST_F(PpsParserTest, ParsePpsInvalidSpsPpsId) {
++  // Invalid pps_id=256
++  buffer_.Clear();
++  generated_pps_.id = 256;
++  generated_pps_.sps_id = 0;
++  WritePps(generated_pps_, 0, 1, 0, &buffer_);
++  EXPECT_EQ(PpsParser::ParsePps(buffer_), std::nullopt);
++
++  // Invalid sps_id=32
++  buffer_.Clear();
++  generated_pps_.id = 0;
++  generated_pps_.sps_id = 32;
++  WritePps(generated_pps_, 0, 1, 0, &buffer_);
++  EXPECT_EQ(PpsParser::ParsePps(buffer_), std::nullopt);
++}
++
+ }  // namespace webrtc
+diff --git a/common_video/h264/sps_parser.cc b/common_video/h264/sps_parser.cc
+index 309f163b72..6c4883668f 100644
+--- a/common_video/h264/sps_parser.cc
++++ b/common_video/h264/sps_parser.cc
+@@ -69,6 +69,9 @@ std::optional<SpsParser::SpsState> SpsParser::ParseSpsUpToVui(
+   reader.ConsumeBits(16);
+   // seq_parameter_set_id: ue(v)
+   sps.id = reader.ReadExponentialGolomb();
++  if (!reader.Ok() || sps.id > H264::kMaxSpsId) {
++    return std::nullopt;
++  }
+   sps.separate_colour_plane_flag = 0;
+   // See if profile_idc has chroma format information.
+   if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
+diff --git a/common_video/h264/sps_parser_unittest.cc b/common_video/h264/sps_parser_unittest.cc
+index 6ab2152725..16b6365a23 100644
+--- a/common_video/h264/sps_parser_unittest.cc
++++ b/common_video/h264/sps_parser_unittest.cc
+@@ -226,4 +226,15 @@ TEST(H264SpsParserTest, TestLog2MaxPicOrderCntMinus4) {
+   EXPECT_FALSE(SpsParser::ParseSps(buffer));
+ }
+ 
++TEST(H264SpsParserTest, TestInvalidSpsId) {
++  Buffer buffer;
++  // Valid sps.id = 31
++  GenerateFakeSps(320u, 180u, 31, 0, 0, &buffer);
++  EXPECT_NE(SpsParser::ParseSps(buffer), std::nullopt);
++
++  // Invalid sps.id = 32
++  GenerateFakeSps(320u, 180u, 32, 0, 0, &buffer);
++  EXPECT_EQ(SpsParser::ParseSps(buffer), std::nullopt);
++}
++
+ }  // namespace webrtc
+diff --git a/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc b/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc
+index b2cc10c3ee..518fabcf9a 100644
+--- a/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc
++++ b/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc
+@@ -597,5 +597,13 @@ TEST(VideoRtpDepacketizerH264Test, EmptyNaluPayload) {
+   ASSERT_TRUE(parsed);
+ }
+ 
++TEST(VideoRtpDepacketizerH264Test, OutOfSpecPpsIdRejected) {
++  // PPS NALU with pps_id=1000 (0x68 0x00 0x7d 0x38 in RBSP), exceeding spec max
++  // 255.
++  const uint8_t kPayload[] = {H264::kPps, 0x00, 0x7D, 0x38};
++  EXPECT_EQ(VideoRtpDepacketizerH264().Parse(CopyOnWriteBuffer(kPayload)),
++            std::nullopt);
++}
++
+ }  // namespace
+ }  // namespace webrtc
+diff --git a/modules/video_coding/h264_sps_pps_tracker.cc b/modules/video_coding/h264_sps_pps_tracker.cc
+index ebd8035725..87e403b330 100644
+--- a/modules/video_coding/h264_sps_pps_tracker.cc
++++ b/modules/video_coding/h264_sps_pps_tracker.cc
+@@ -51,12 +51,23 @@ H264SpsPpsTracker::FixedBitstream H264SpsPpsTracker::CopyAndFixBitstream(
+   for (const NaluInfo& nalu : h264_header.nalus) {
+     switch (nalu.type) {
+       case H264::NaluType::kSps: {
++        if (nalu.sps_id < 0 || nalu.sps_id > H264::kMaxSpsId) {
++          RTC_LOG(LS_WARNING) << "SPS id out of bounds: " << nalu.sps_id;
++          return {.action = kDrop};
++        }
+         SpsInfo& sps_info = sps_data_[nalu.sps_id];
+         sps_info.width = video_header->width;
+         sps_info.height = video_header->height;
+         break;
+       }
+       case H264::NaluType::kPps: {
++        if (nalu.pps_id < 0 || nalu.pps_id > H264::kMaxPpsId ||
++            nalu.sps_id < 0 || nalu.sps_id > H264::kMaxSpsId) {
++          RTC_LOG(LS_WARNING)
++              << "PPS or SPS id out of bounds: pps_id=" << nalu.pps_id
++              << " sps_id=" << nalu.sps_id;
++          return {.action = kDrop};
++        }
+         pps_data_[nalu.pps_id].sps_id = nalu.sps_id;
+         break;
+       }
+@@ -222,6 +233,12 @@ void H264SpsPpsTracker::InsertSpsPpsNalus(const std::vector<uint8_t>& sps,
+     return;
+   }
+ 
++  if (parsed_sps->id > H264::kMaxSpsId || parsed_pps->id > H264::kMaxPpsId ||
++      parsed_pps->sps_id > H264::kMaxSpsId) {
++    RTC_LOG(LS_WARNING) << "Parsed SPS/PPS ID out of bounds.";
++    return;
++  }
++
+   SpsInfo sps_info;
+   sps_info.width = parsed_sps->width;
+   sps_info.height = parsed_sps->height;
+diff --git a/modules/video_coding/h264_sps_pps_tracker_unittest.cc b/modules/video_coding/h264_sps_pps_tracker_unittest.cc
+index adb2307526..8ebe6c8a03 100644
+--- a/modules/video_coding/h264_sps_pps_tracker_unittest.cc
++++ b/modules/video_coding/h264_sps_pps_tracker_unittest.cc
+@@ -405,5 +405,44 @@ TEST_F(TestH264SpsPpsTracker, SaveRestoreWidthHeight) {
+   EXPECT_EQ(idr_header.height, 240);
+ }
+ 
++TEST_F(TestH264SpsPpsTracker, OutOfBoundsSpsPpsIds) {
++  std::vector<uint8_t> data = {H264::NaluType::kSps, 0};
++
++  // Invalid SPS ID = 32
++  H264VideoHeader invalid_sps_header;
++  NaluInfo sps_info;
++  sps_info.type = H264::NaluType::kSps;
++  sps_info.sps_id = 32;
++  sps_info.pps_id = -1;
++  invalid_sps_header.h264().nalus.push_back(sps_info);
++  EXPECT_EQ(tracker_.CopyAndFixBitstream(data, &invalid_sps_header).action,
++            H264SpsPpsTracker::kDrop);
++
++  // Invalid SPS ID = -2
++  H264VideoHeader invalid_neg_sps_header;
++  sps_info.sps_id = -2;
++  invalid_neg_sps_header.h264().nalus.push_back(sps_info);
++  EXPECT_EQ(tracker_.CopyAndFixBitstream(data, &invalid_neg_sps_header).action,
++            H264SpsPpsTracker::kDrop);
++
++  // Invalid PPS ID = 256
++  data = {H264::NaluType::kPps, 0};
++  H264VideoHeader invalid_pps_header;
++  NaluInfo pps_info;
++  pps_info.type = H264::NaluType::kPps;
++  pps_info.sps_id = 0;
++  pps_info.pps_id = 256;
++  invalid_pps_header.h264().nalus.push_back(pps_info);
++  EXPECT_EQ(tracker_.CopyAndFixBitstream(data, &invalid_pps_header).action,
++            H264SpsPpsTracker::kDrop);
++
++  // Invalid PPS ID = -1
++  H264VideoHeader invalid_neg_pps_header;
++  pps_info.pps_id = -1;
++  invalid_neg_pps_header.h264().nalus.push_back(pps_info);
++  EXPECT_EQ(tracker_.CopyAndFixBitstream(data, &invalid_neg_pps_header).action,
++            H264SpsPpsTracker::kDrop);
++}
++
+ }  // namespace video_coding
+ }  // namespace webrtc
+diff --git a/modules/video_coding/h26x_packet_buffer.cc b/modules/video_coding/h26x_packet_buffer.cc
+index cee203a757..148aefb103 100644
+--- a/modules/video_coding/h26x_packet_buffer.cc
++++ b/modules/video_coding/h26x_packet_buffer.cc
+@@ -377,6 +377,12 @@ void H26xPacketBuffer::InsertSpsPpsNalus(const std::vector<uint8_t>& sps,
+     return;
+   }
+ 
++  if (parsed_sps->id > H264::kMaxSpsId || parsed_pps->id > H264::kMaxPpsId ||
++      parsed_pps->sps_id > H264::kMaxSpsId) {
++    RTC_LOG(LS_WARNING) << "Parsed SPS/PPS ID out of bounds.";
++    return;
++  }
++
+   SpsInfo sps_info;
+   sps_info.size = sps.size();
+   sps_info.width = parsed_sps->width;
+@@ -419,12 +425,23 @@ bool H26xPacketBuffer::FixH264Packet(Packet& packet) {
+     for (const NaluInfo& nalu : h264_header.nalus) {
+       switch (nalu.type) {
+         case H264::NaluType::kSps: {
++          if (nalu.sps_id < 0 || nalu.sps_id > H264::kMaxSpsId) {
++            RTC_LOG(LS_WARNING) << "SPS id out of bounds: " << nalu.sps_id;
++            return false;
++          }
+           SpsInfo& sps_info = sps_data_[nalu.sps_id];
+           sps_info.width = video_header.width;
+           sps_info.height = video_header.height;
+           break;
+         }
+         case H264::NaluType::kPps: {
++          if (nalu.pps_id < 0 || nalu.pps_id > H264::kMaxPpsId ||
++              nalu.sps_id < 0 || nalu.sps_id > H264::kMaxSpsId) {
++            RTC_LOG(LS_WARNING)
++                << "PPS or SPS id out of bounds: pps_id=" << nalu.pps_id
++                << " sps_id=" << nalu.sps_id;
++            return false;
++          }
+           pps_data_[nalu.pps_id].sps_id = nalu.sps_id;
+           break;
+         }
+diff --git a/modules/video_coding/h26x_packet_buffer_unittest.cc b/modules/video_coding/h26x_packet_buffer_unittest.cc
+index 8a50b786d2..5d18e120fb 100644
+--- a/modules/video_coding/h26x_packet_buffer_unittest.cc
++++ b/modules/video_coding/h26x_packet_buffer_unittest.cc
+@@ -133,7 +133,7 @@ H264Packet& H264Packet::Slice(std::vector<uint8_t> payload) {
+ H264Packet& H264Packet::Sps(std::vector<uint8_t> payload, int sps_id) {
+   auto& h264_header = H264Header();
+   auto nalu_info = MakeNaluInfo(kSps);
+-  nalu_info.pps_id = sps_id;
++  nalu_info.sps_id = sps_id;
+   h264_header.nalus.push_back(nalu_info);
+   nalu_payloads_.push_back(std::move(payload));
+   return *this;

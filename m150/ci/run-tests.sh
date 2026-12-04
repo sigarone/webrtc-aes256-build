@@ -68,7 +68,7 @@ T8_FILTER="FrameReplayWindow.*:FrameCryptorReplay.*"
 # T9 (upstream gtests): the 7 pre-existing FrameCryptor / KeyProvider /
 # DataPacketCryptor tests (compiled but never run before P12), moved to the
 # 32-byte keys P1 requires, plus the P1/P12 key-provider checks.
-T9_FILTER="FrameCryptor.KeyProvider:KeyProvider.*:DataPacketCryptor.*"
+T9_FILTER="FrameCryptor.*:KeyProvider.*:DataPacketCryptor.*:SifTransformTest.*:H264PpsIdTransformTest.*:ParseH264IdrPpsId.*"
 # T10 (P9): the certificate stats cache must not keep a pair taken before
 # the remote certificate was known, plus the upstream cache test it must not
 # break. Both configs.
@@ -92,7 +92,28 @@ T11_FILTER="*QaudionStrict*"
 # audio_encoder_opus_unittest.cc by m150/ci/apply-tests.py. Both configs.
 T12_FILTER="QaudionOpusBandLimit.*"
 
+# T13-T17 (U-* upstream fixes): the unit tests of the code those patches touch.
+# T13 (modules_unittests): RTP packetizers, forward error correction, the video packet
+# buffer, NetEq DspHelper, the H.264 RTP depacketizer, reference finder and VP9 frame
+# buffer pool. T14 (rtc_unittests): STUN messages. T15 (peerconnection_unittests):
+# SDP offer/answer. T16 (dcsctp_unittests): SCTP socket, state cookie, outstanding
+# data. T17 (common_video_unittests): H.264 SPS parser and common helpers, frame
+# buffer pool. T16-T19 are separate binaries that only the Linux test job builds.
+# All run in both configs.
+T13_FILTER="*RtpFec*:*RtpPacketizer*:*PacketBuffer*:*FecTest*:TestRtpFrameReferenceFinder.*:DspHelper.*:VideoRtpDepacketizerH264Test.*:Vp9FrameBufferPoolTest.*"
+T14_FILTER="StunTest.*"
+T15_FILTER="SdpOfferAnswerTest.*"
+T16_FILTER="DcSctpSocket*:StateCookieTest.*:OutstandingDataTest.*"
+T17_FILTER="H264SpsParserTest.*:H264CommonTest.*:*FrameBufferPool*"
+# T18 (modules_tests): the VP8/VP9 decoder and encoder tests (video_coding_modules_tests,
+# they run on the resource files of src/resources that the sync step fetches).
+T18_FILTER="*TestVp8Impl*:*TestVp9Impl*"
+# T19 (video_tests): the receive-side RTP handling, incl. the
+# sequence number recovery. modules_unittests (T13) also runs TestRtpFrameReferenceFinder.
+T19_FILTER="*RtpVideoStreamReceiver2*"
+
 any=0
+dead=0
 # <name>:<binary>:<filter>. In the strict config, T1/T2 are the upstream
 # expectations that P6/P7 deliberately change (AES-128 / non-GCM SRTP suites,
 # DTLS 1.2 handshakes), so they are expected to fail there by design and are
@@ -104,7 +125,10 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
             "T7:rtc_unittests:$T7_FILTER" "T8:rtc_unittests:$T8_FILTER" \
             "T9:rtc_unittests:$T9_FILTER" \
             "T10:peerconnection_unittests:$T10_FILTER" \
-            "T11:rtc_unittests:$T11_FILTER" "T12:modules_unittests:$T12_FILTER"; do
+            "T11:rtc_unittests:$T11_FILTER" "T12:modules_unittests:$T12_FILTER" \
+            "T13:modules_unittests:$T13_FILTER" "T14:rtc_unittests:$T14_FILTER" \
+            "T15:peerconnection_unittests:$T15_FILTER" "T16:dcsctp_unittests:$T16_FILTER" \
+            "T17:common_video_unittests:$T17_FILTER" "T18:modules_tests:$T18_FILTER"             "T19:video_tests:$T19_FILTER"; do
   name=${spec%%:*}
   rest=${spec#*:}
   bin=${rest%%:*}
@@ -121,21 +145,43 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
     echo "::notice::$name: strict-transport negative tests, compiled out of the switchable config - run in the strict config only"
     continue
   fi
+  if { [ "$name" = T16 ] || [ "$name" = T17 ] || [ "$name" = T18 ] || [ "$name" = T19 ]; } && [ ! -e "$OUT/$bin$EXE" ]; then
+    echo "::notice::$name: $bin is not built in this job - skipped"
+    continue
+  fi
   n=$("$OUT/$bin$EXE" "--gtest_filter=$filt" --gtest_list_tests | grep -c '^  ' || true)
   # Minimum number of tests a filter must select. T6/T11 are ours: if a guard
   # (#if) ever drops most of them the remaining few must not keep the job green.
   min=1
-  case "$name" in T6) min=13 ;; T11) min=14 ;; T12) min=4 ;; esac
+  case "$name" in T6) min=13 ;; T11) min=14 ;; T12) min=4 ;; T18) min=20 ;; esac
   if [ "${n:-0}" -lt "$min" ]; then
     echo "::error::$name: filter '$filt' selects ${n:-0} test(s) in $bin, expected at least $min - the check would silently pass"
     exit 1
   fi
+  # Every pattern of the filter has to select at least one test: a dead pattern in
+  # a group that otherwise passes would hide that the code it names is not tested.
+  oldifs=$IFS; IFS=:
+  for pat in $filt; do
+    IFS=$oldifs
+    case "$pat" in -*) continue ;; esac
+    pn=$("$OUT/$bin$EXE" "--gtest_filter=$pat" --gtest_list_tests | grep -c '^  ' || true)
+    if [ "${pn:-0}" -lt 1 ]; then
+      echo "::error::$name: pattern '$pat' selects 0 tests in $bin"
+      dead=1
+    fi
+    IFS=:
+  done
+  IFS=$oldifs
   echo "::group::$name ($bin, $n tests, $filt)"
   "$OUT/$bin$EXE" "--gtest_filter=$filt"
   echo "::endgroup::"
   any=$((any + 1))
 done
+if [ "${dead:-0}" -ne 0 ]; then
+  echo "::error::run-tests: one or more filter patterns select no test (see above)"
+  exit 1
+fi
 if [ "$any" -eq 0 ]; then
-  echo "::warning::no T1-T12 filters ran - build-only smoke passed, no tests ran"
+  echo "::warning::no T1-T19 filters ran - build-only smoke passed, no tests ran"
 fi
 echo "run-tests: $any filter group(s) passed ($CONFIG)"

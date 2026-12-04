@@ -1,0 +1,139 @@
+Upstream: webrtc ad255b4e05288681bb95e861788dc63722c0112e
+Subject: Handle failed I420 conversion in VideoFrameSampler::Create
+Adaptation: Uses ToI420() and a null check; ToI420ForInspection() (another upstream commit) is not in M150. The unit-test hunks that depend on it are dropped.
+
+diff --git a/video/corruption_detection/BUILD.gn b/video/corruption_detection/BUILD.gn
+index ce9dacfa83..77f47a9609 100644
+--- a/video/corruption_detection/BUILD.gn
++++ b/video/corruption_detection/BUILD.gn
+@@ -199,6 +199,7 @@ if (rtc_include_tests) {
+     deps = [
+       ":halton_frame_sampler",
+       ":video_frame_sampler",
++      "../../api:make_ref_counted",
+       "../../api:scoped_refptr",
+       "../../api/video:video_frame",
+       "../../test:test_support",
+diff --git a/video/corruption_detection/halton_frame_sampler.cc b/video/corruption_detection/halton_frame_sampler.cc
+index 4efadcf15c..13d911cd3c 100644
+--- a/video/corruption_detection/halton_frame_sampler.cc
++++ b/video/corruption_detection/halton_frame_sampler.cc
+@@ -213,14 +213,14 @@ std::vector<FilteredSample> GetSampleValuesForFrame(
+           /*crop_height=*/frame.height());
+       scaled_frame.set_video_frame_buffer(scaled_buffer);
+     } else {
+-      scoped_refptr<I420Buffer> scaled_buffer =
+-          I420Buffer::Create(scaled_width, scaled_height);
+       scoped_refptr<I420BufferInterface> buffer =
+           frame.video_frame_buffer()->ToI420();
+       if (buffer == nullptr) {
+         RTC_LOG(LS_WARNING) << "Unable to convert frame to I420 format.";
+         return {};
+       }
++      scoped_refptr<I420Buffer> scaled_buffer =
++          I420Buffer::Create(scaled_width, scaled_height);
+       scaled_buffer->ScaleFrom(*buffer);
+       scaled_frame.set_video_frame_buffer(scaled_buffer);
+     }
+diff --git a/video/corruption_detection/halton_frame_sampler_unittest.cc b/video/corruption_detection/halton_frame_sampler_unittest.cc
+index b36a212330..f3822c785c 100644
+--- a/video/corruption_detection/halton_frame_sampler_unittest.cc
++++ b/video/corruption_detection/halton_frame_sampler_unittest.cc
+@@ -16,9 +16,11 @@
+ #include <span>
+ #include <vector>
+ 
++#include "api/make_ref_counted.h"
+ #include "api/scoped_refptr.h"
+ #include "api/video/i420_buffer.h"
+ #include "api/video/video_frame.h"
++#include "api/video/video_frame_buffer.h"
+ #include "test/gmock.h"
+ #include "test/gtest.h"
+ #include "video/corruption_detection/video_frame_sampler.h"
+@@ -42,6 +44,14 @@ constexpr int kDefaultScaledWidth = 4;
+ constexpr int kDefaultScaledHeight = 4;
+ constexpr double kDefaultStdDevGaussianBlur = 0.02;
+ 
++class NullI420ConversionBuffer : public VideoFrameBuffer {
++ public:
++  Type type() const override { return Type::kNative; }
++  int width() const override { return kDefaultScaledWidth; }
++  int height() const override { return kDefaultScaledHeight; }
++  scoped_refptr<I420BufferInterface> ToI420() override { return nullptr; }
++};
++
+ #if GTEST_HAS_DEATH_TEST
+ // Defaults for blurring tests.
+ constexpr int kDefaultRow = 3;
+@@ -239,6 +249,23 @@ TEST(HaltonFrameSamplerGaussianFilteringTest,
+               IsEmpty());
+ }
+ 
++TEST(HaltonFrameSamplerGaussianFilteringTest,
++     ShouldReturnEmptyListWhenToI420ConversionFails) {
++  VideoFrame frame =
++      VideoFrame::Builder()
++          .set_video_frame_buffer(make_ref_counted<NullI420ConversionBuffer>())
++          .build();
++
++  EXPECT_THAT(GetSampleValuesForFrame(frame, MakeDefaultSampleCoordinates(),
++                                      kDefaultScaledWidth, kDefaultScaledHeight,
++                                      kDefaultStdDevGaussianBlur),
++              IsEmpty());
++  EXPECT_THAT(GetSampleValuesForFrame(frame, MakeDefaultSampleCoordinates(),
++                                      /*scaled_width=*/2, /*scaled_height=*/2,
++                                      kDefaultStdDevGaussianBlur),
++              IsEmpty());
++}
++
+ TEST(HaltonFrameSamplerGaussianFilteringTest,
+      ShouldReturnGivenValueWhenNoScalingOrFilteringIsDefined) {
+   // 4x4 i420 frame data.
+diff --git a/video/corruption_detection/video_frame_sampler.cc b/video/corruption_detection/video_frame_sampler.cc
+index 9fbce93b65..caf9500818 100644
+--- a/video/corruption_detection/video_frame_sampler.cc
++++ b/video/corruption_detection/video_frame_sampler.cc
+@@ -123,20 +123,32 @@ std::unique_ptr<VideoFrameSampler> VideoFrameSampler::Create(
+   }
+   switch (frame.video_frame_buffer()->type()) {
+     case VideoFrameBuffer::Type::kNV12: {
+-      return std::make_unique<NV12FrameSampler>(
+-          scoped_refptr<const NV12BufferInterface>(
+-              frame.video_frame_buffer()->GetNV12()));
++      scoped_refptr<const NV12BufferInterface> buffer(
++          frame.video_frame_buffer()->GetNV12());
++      if (buffer == nullptr) {
++        return nullptr;
++      }
++      return std::make_unique<NV12FrameSampler>(std::move(buffer));
+     }
+     case VideoFrameBuffer::Type::kI420:
+-    case VideoFrameBuffer::Type::kI420A:
++    case VideoFrameBuffer::Type::kI420A: {
+       // Native I420 and I420A are used directly (Alpha channel ignored).
+-      return std::make_unique<I420FrameSampler>(
+-          scoped_refptr<const I420BufferInterface>(
+-              frame.video_frame_buffer()->GetI420()));
+-    default:
++      scoped_refptr<const I420BufferInterface> buffer(
++          frame.video_frame_buffer()->GetI420());
++      if (buffer == nullptr) {
++        return nullptr;
++      }
++      return std::make_unique<I420FrameSampler>(std::move(buffer));
++    }
++    default: {
+       // Conversion and copy to I420 from some other format.
+-      return std::make_unique<I420FrameSampler>(
+-          frame.video_frame_buffer()->ToI420());
++      scoped_refptr<const I420BufferInterface> buffer =
++          frame.video_frame_buffer()->ToI420();
++      if (buffer == nullptr) {
++        return nullptr;
++      }
++      return std::make_unique<I420FrameSampler>(std::move(buffer));
++    }
+   }
+ }
+ 

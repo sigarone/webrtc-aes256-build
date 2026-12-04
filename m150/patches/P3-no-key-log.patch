@@ -41,6 +41,13 @@ credential to whatever the app logs:
   TURN password/credential verbatim; both now print "<redacted>".
 None of these strings is parsed anywhere (logging/debug only).
 
+Rebased onto webrtc-sdk/webrtc @ a6e44487fb2a. The fork's #311 removes the same
+key-material log lines in frame_crypto_transformer.cc (it logs lengths only, at
+LS_VERBOSE, and drops the hex dumps). That version is kept and this patch's two
+deletions there are dropped; the rest (ICE password, candidate string, TURN
+credential in toString()/description) is unchanged. The binary gate patterns
+(derived_key, "slat << ", raw_key) do not match the fork's new strings.
+
 diff --git a/api/candidate.cc b/api/candidate.cc
 index e3e0a28..f6e5d28 100644
 --- a/api/candidate.cc
@@ -62,44 +69,6 @@ index e3e0a28..f6e5d28 100644
    return ost.Release();
  }
  
-diff --git a/api/crypto/frame_crypto_transformer.cc b/api/crypto/frame_crypto_transformer.cc
-index d5099e5..8671166 100644
---- a/api/crypto/frame_crypto_transformer.cc
-+++ b/api/crypto/frame_crypto_transformer.cc
-@@ -258,12 +258,11 @@ int DeriveHkdfSha256FromSecret(const std::vector<uint8_t>& secret,
-     return ErrorUnexpected;
-   }
- 
--  RTC_LOG(LS_INFO) << "secret " << to_uint8_list(secret)
--                   << " len " << secret.size() << " slat << "
--                   << to_uint8_list(salt) << " len "
--                   << salt.size() << "\n derived_key "
--                   << to_uint8_list(derived_key)
--                   << " len " << derived_key.size();
-+  // SECURITY: never log key material. Upstream printed the input secret, the
-+  // salt and the derived key here as decimal byte lists at LS_INFO; apps that
-+  // enable INFO logging (RTCSetMinDebugLogLevel(.info), logcat, ...) then leak
-+  // the E2EE frame key into their log capture and any uploaded diagnostics.
-+  // Removed; keep it removed when rebasing on upstream.
- 
-   return Success;
- }
-@@ -282,13 +281,8 @@ int DerivePBKDF2KeyFromRawKey(const std::vector<uint8_t> raw_key,
-     return ErrorUnexpected;
-   }
- 
--  RTC_LOG(LS_INFO) << "raw_key "
--                   << to_uint8_list(raw_key) << " len "
--                   << raw_key.size() << " slat << "
--                   << to_uint8_list(salt) << " len "
--                   << salt.size() << "\n derived_key "
--                   << to_uint8_list(derived_key)
--                   << " len " << derived_key.size();
-+  // SECURITY: never log key material (raw key, salt, derived key). See the
-+  // note in DeriveHkdfSha256FromSecret().
- 
-   return Success;
- }
 diff --git a/p2p/base/p2p_transport_channel.cc b/p2p/base/p2p_transport_channel.cc
 index 4edd58d..bb2fda8 100644
 --- a/p2p/base/p2p_transport_channel.cc

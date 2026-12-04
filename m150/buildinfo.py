@@ -44,7 +44,7 @@ SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 # m150/fetch-opus-dnn-weights.sh (three independent copies by necessity: sh
 # scripts vs this Python script; if the source author ever re-pins webrtc_ref,
 # all three need updating together - see m150/README.md).
-WEBRTC_SRC_PIN = "ba469aa2093ba950066258ca0a59a6fbd1295582"
+WEBRTC_SRC_PIN = "a6e44487fb2a1bf9d6e741fe25cb21d21d478215"
 BORINGSSL_PIN = "f91f1447397c6719f9774dfb8e67329378e1f3d3"
 # chromium/src/third_party (DEPS 'src/third_party'); Opus is vendored inline
 # there, see m150/ci/sync.sh.

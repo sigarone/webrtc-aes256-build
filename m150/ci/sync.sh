@@ -69,12 +69,12 @@ case "$TARGET_OS_CSV" in ''|*[!A-Za-z0-9,_-]*) echo "::error::sync: target_os ch
 DEPOT_TOOLS_SHA=a07c06fe67a1a9d64ac4728df3a11c1ceb0cf73e
 case "$DEPOT_TOOLS_SHA" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "::error::sync: DEPOT_TOOLS_SHA must be a full 40-hex commit" >&2; exit 2 ;; esac
 
-# Pins resolved 2026-09-28 from webrtc-sdk/webrtc@ba469aa2093ba950066258ca0a59a6fbd1295582's
+# Pins resolved 2026-09-28 (re-pinned 2026-12-04: the DEPS entries below are identical at both webrtc commits) from webrtc-sdk/webrtc@a6e44487fb2a1bf9d6e741fe25cb21d21d478215's
 # own DEPS file (raw.githubusercontent.com), i.e. these are NOT independently
 # chosen - they are exactly what that commit's DEPS says src/third_party/{
 # boringssl,opus}/src must be at. See m150/README.md for how to re-derive
 # them if the source author ever re-pins webrtc_ref.
-WEBRTC_PIN=ba469aa2093ba950066258ca0a59a6fbd1295582
+WEBRTC_PIN=a6e44487fb2a1bf9d6e741fe25cb21d21d478215
 BORINGSSL_PIN=f91f1447397c6719f9774dfb8e67329378e1f3d3
 # src/third_party is its own repo (chromium/src/third_party, DEPS line 88-89
 # at WEBRTC_PIN). Opus is NOT a separate git checkout at this revision: it
@@ -85,6 +85,11 @@ BORINGSSL_PIN=f91f1447397c6719f9774dfb8e67329378e1f3d3
 # so every sync would have failed closed).
 THIRD_PARTY_PIN=7c92732938de0ef7e28f5da231994723f938f407
 OPUS_PIN=55513e81d8f606bd75d0ff773d2144e5f2a732f5
+# Dependencies that carry U-* backport patches (same DEPS file): the patches are written against
+# exactly these revisions.
+DAV1D_PIN=1718ff9aded99f0a89f5c7940d6afb8948301e33
+LIBVPX_PIN=31af37b1bd2774d11a932c1cd9a3849328375f64
+LIBYUV_PIN=de63bd90f4396313f864ad58b65279e7894451a9
 
 case "$(uname -s 2>/dev/null || echo unknown)" in MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;; *) IS_WIN=0 ;; esac
 if [ "$IS_WIN" -eq 1 ]; then
@@ -256,6 +261,9 @@ check_pin() {
 check_pin "webrtc src"           "$WORKDIR/src"                             "$WEBRTC_PIN"
 check_pin "third_party"           "$WORKDIR/src/third_party"                 "$THIRD_PARTY_PIN"
 check_pin "third_party/boringssl" "$WORKDIR/src/third_party/boringssl/src"  "$BORINGSSL_PIN"
+check_pin "third_party/dav1d"     "$WORKDIR/src/third_party/dav1d/libdav1d"      "$DAV1D_PIN"
+check_pin "third_party/libvpx"    "$WORKDIR/src/third_party/libvpx/source/libvpx" "$LIBVPX_PIN"
+check_pin "third_party/libyuv"    "$WORKDIR/src/third_party/libyuv"              "$LIBYUV_PIN"
 # Opus: inline in the third_party repo verified just above; its README must
 # name exactly the pinned upstream commit, and opus/src must not have been
 # turned into a separate (unverified) checkout by a DEPS change.

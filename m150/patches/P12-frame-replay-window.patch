@@ -80,12 +80,30 @@ rtc_unittests, run by m150/ci/run-tests.sh as T7-T9 in both GN configs):
   and replayScenarios - closing review item L3 (no test ever ran the native
   decryptFrame over any vector).
 
+Rebased onto webrtc-sdk/webrtc @ a6e44487fb2a, on top of P1/P2/P3/P6.
+- The fork's PPS-id retry in encryptFrame() (#327) took a new IV with the old
+  makeIv(ssrc, timestamp); it now takes the next send counter from the key
+  handler (never reused) and sends the frame as it is if the counter is
+  exhausted.
+- KeyProviderOptions: discard_frame_when_cryptor_not_ready keeps the default of
+  true set here; the fork's copy of that field (#328) and key_size (#302) are
+  carried in the merged constructors.
+- The fork's new unit tests are adapted to this series: 32-byte keys, key_size
+  never weakens the key, trailer bypass expectations follow
+  MagicBytesBypassAllowed(), and the H.264 PPS round trip uses a separate key
+  provider for the receiving side (a receiver drops its own send ssrc).
+- The fork's H.264 PPS-id retry (#327) makes a sealed IDR frame differ from the
+  shared KAT vector, which was sealed once. The KAT reseal checks accept a
+  different sealed H.264 frame only if it opens to the plaintext, its counter is
+  one of the at most 15 retries after the vector's, re-escaping its unescaped
+  body gives exactly the frame, and it holds exactly the plaintext's start codes;
+  all other frames still have to match byte for byte.
 
 diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
-index a455b74..d99082e 100644
+index 452b089..e574701 100644
 --- a/api/crypto/BUILD.gn
 +++ b/api/crypto/BUILD.gn
-@@ -105,6 +105,11 @@ if (rtc_include_tests) {
+@@ -107,10 +107,16 @@ if (rtc_include_tests) {
      deps = [
        ":crypto",
        ":frame_crypto_transformer",
@@ -95,13 +113,18 @@ index a455b74..d99082e 100644
 +      "../../modules/rtp_rtcp:rtp_video_header",
 +      "../../rtc_base:threading",
        "//testing/gtest",
+       "//third_party/boringssl",
+       "../../api:mock_transformable_video_frame",
+       "../../common_video",
++      "../../rtc_base:qaudion_tuning",
+       "../../rtc_base:rtc_event",
+       "../../rtc_base:threading",
        "../../test:test_support",
-     ]
 diff --git a/api/crypto/frame_crypto_transformer.cc b/api/crypto/frame_crypto_transformer.cc
-index 8671166..6eb3642 100644
+index 9934172..c03631e 100644
 --- a/api/crypto/frame_crypto_transformer.cc
 +++ b/api/crypto/frame_crypto_transformer.cc
-@@ -21,11 +21,13 @@
+@@ -21,12 +21,14 @@
  #include <openssl/err.h>
  #include <openssl/evp.h>
  #include <openssl/hkdf.h>
@@ -109,14 +132,15 @@ index 8671166..6eb3642 100644
  #include <openssl/pem.h>
  #include <openssl/rand.h>
  
- #include <iomanip>
+ #include <algorithm>
+ #include <array>
  #include <iostream>
 +#include <optional>
- #include <sstream>
  #include <string>
  
-@@ -387,6 +389,154 @@ int ParticipantKeyHandler::DoKeyDerivation(const std::vector<uint8_t>& key,
-   return OperationError;
+ #include "absl/container/inlined_vector.h"
+@@ -451,6 +453,154 @@ std::optional<uint32_t> ParseH264IdrPpsId(std::span<const uint8_t> nalu) {
+   return slice_header->pic_parameter_set_id;
  }
  
 +// ---- Q-Audion P12: sender counter and receiver anti-replay window ---------
@@ -270,7 +294,7 @@ index 8671166..6eb3642 100644
  FrameCryptorTransformer::FrameCryptorTransformer(
      webrtc::Thread* signaling_thread,
      const std::string participant_id,
-@@ -514,7 +664,20 @@ void FrameCryptorTransformer::encryptFrame(
+@@ -578,7 +728,20 @@ void FrameCryptorTransformer::encryptFrame(
    webrtc::Buffer frame_trailer = webrtc::Buffer::CreateUninitializedWithSize(2);
    frame_trailer[0] = getIvSize();
    frame_trailer[1] = key_index_;
@@ -292,7 +316,24 @@ index 8671166..6eb3642 100644
  
    webrtc::Buffer payload =
        webrtc::Buffer::CreateUninitializedWithSize(data_in.size() - unencrypted_bytes);
-@@ -670,11 +833,42 @@ void FrameCryptorTransformer::decryptFrame(
+@@ -615,7 +778,15 @@ void FrameCryptorTransformer::encryptFrame(
+     if (ParseH264IdrPpsId(sent_slice) == pps_id) {
+       break;
+     }
+-    iv = makeIv(frame->GetSsrc(), frame->GetTimestamp());
++    // Q-Audion P12: every attempt takes its own counter from the key handler
++    // (never reused). With the counter exhausted the frame goes out as it is,
++    // encrypted under the counter it already holds.
++    std::optional<webrtc::Buffer> next_iv =
++        makeIv(key_handler.get(), frame->GetSsrc(), frame->GetTimestamp());
++    if (!next_iv.has_value()) {
++      break;
++    }
++    iv = std::move(*next_iv);
+   }
+ 
+   if (result == Success) {
+@@ -769,11 +940,45 @@ void FrameCryptorTransformer::decryptFrame(
      frame_header[i] = data_in[i];
    }
  
@@ -325,9 +366,12 @@ index 8671166..6eb3642 100644
 +#endif // RTC_ENABLE_H265
 +  }
 +
-+  // Q-Audion: RBSP unescaping shrinks the buffer; re-check before subtracting.
++  // RBSP unescaping can make the buffer shorter than the check above allowed.
 +  if (encrypted_buffer.size() <
-+      static_cast<size_t>(getIvSize()) + 2 + kGcmTagBytes) {
++      static_cast<size_t>(getIvSize()) + 2 + kAesGcmTagLengthBytes) {
++    RTC_LOG(LS_WARNING) << "FrameCryptorTransformer::decryptFrame() frame "
++                           "too short after RBSP unescaping, size "
++                        << encrypted_buffer.size();
 +    if (last_dec_error_ != FrameCryptionState::kDecryptionFailed) {
 +      last_dec_error_ = FrameCryptionState::kDecryptionFailed;
 +      onFrameCryptionStateChanged(last_dec_error_);
@@ -340,20 +384,20 @@ index 8671166..6eb3642 100644
  
    if (ivLength != getIvSize()) {
      RTC_LOG(LS_WARNING) << "FrameCryptorTransformer::decryptFrame() ivLength["
-@@ -714,34 +908,27 @@ void FrameCryptorTransformer::decryptFrame(
+@@ -813,36 +1018,27 @@ void FrameCryptorTransformer::decryptFrame(
  
    webrtc::Buffer iv = webrtc::Buffer::CreateUninitializedWithSize(ivLength);
    for (size_t i = 0; i < ivLength; i++) {
 -    iv[i] = data_in[data_in.size() - 2 - ivLength + i];
--  }
--
++    iv[i] = encrypted_buffer[encrypted_buffer.size() - 2 - ivLength + i];
+   }
+ 
 -  webrtc::Buffer encrypted_buffer =
 -      webrtc::Buffer::CreateUninitializedWithSize(data_in.size() - unencrypted_bytes);
 -  for (size_t i = unencrypted_bytes; i < data_in.size(); i++) {
 -    encrypted_buffer[i - unencrypted_bytes] = data_in[i];
-+    iv[i] = encrypted_buffer[encrypted_buffer.size() - 2 - ivLength + i];
-   }
- 
+-  }
+-
 -  if (FrameIsH264(frame.get(), type_) &&
 -      NeedsRbspUnescaping(encrypted_buffer)) {
 -    encrypted_buffer.SetData(
@@ -366,9 +410,11 @@ index 8671166..6eb3642 100644
 -#endif // RTC_ENABLE_H265
 -  }
 -
--  // Q-Audion: RBSP unescaping shrinks the buffer; re-check before subtracting.
--  if (encrypted_buffer.size() <
--      static_cast<size_t>(ivLength) + 2 + kGcmTagBytes) {
+-  // RBSP unescaping can make the buffer shorter than the check above allowed.
+-  if (encrypted_buffer.size() < ivLength + 2 + kAesGcmTagLengthBytes) {
+-    RTC_LOG(LS_WARNING) << "FrameCryptorTransformer::decryptFrame() frame "
+-                           "too short after RBSP unescaping, size "
+-                        << encrypted_buffer.size();
 -    if (last_dec_error_ != FrameCryptionState::kDecryptionFailed) {
 -      last_dec_error_ = FrameCryptionState::kDecryptionFailed;
 -      onFrameCryptionStateChanged(last_dec_error_);
@@ -394,7 +440,7 @@ index 8671166..6eb3642 100644
      return;
    }
  
-@@ -839,6 +1026,14 @@ void FrameCryptorTransformer::decryptFrame(
+@@ -940,6 +1136,14 @@ void FrameCryptorTransformer::decryptFrame(
      return;
    }
  
@@ -409,7 +455,7 @@ index 8671166..6eb3642 100644
    webrtc::Buffer payload(buffer.data(), buffer.size());
    webrtc::Buffer data_out;
    data_out.AppendData(frame_header);
-@@ -864,24 +1059,58 @@ void FrameCryptorTransformer::onFrameCryptionStateChanged(
+@@ -965,24 +1169,58 @@ void FrameCryptorTransformer::onFrameCryptionStateChanged(
    }
  }
  
@@ -477,55 +523,47 @@ index 8671166..6eb3642 100644
    switch (algorithm_) {
      case Algorithm::kAesGcm:
 diff --git a/api/crypto/frame_crypto_transformer.h b/api/crypto/frame_crypto_transformer.h
-index 659fab4..da582f5 100644
+index 2d0edbf..8627099 100644
 --- a/api/crypto/frame_crypto_transformer.h
 +++ b/api/crypto/frame_crypto_transformer.h
-@@ -18,7 +18,13 @@
+@@ -18,9 +18,14 @@
  #define WEBRTC_FRAME_CRYPTOR_TRANSFORMER_H_
  
  #include <atomic>
 +#include <bitset>
 +#include <cstdint>
 +#include <map>
-+#include <optional>
+ #include <optional>
+ #include <span>
 +#include <string>
  #include <unordered_map>
 +#include <vector>
  
  #include "api/frame_transformer_interface.h"
  #include "api/make_ref_counted.h"
-@@ -50,22 +56,27 @@ struct KeyProviderOptions {
+@@ -52,7 +57,11 @@ struct KeyProviderOptions {
    int failure_tolerance;
    // key ring size should be between 1 and 255
    int key_ring_size;
--  bool discard_frame_when_cryptor_not_ready;
+-  bool discard_frame_when_cryptor_not_ready = false;
 +  // Q-Audion P12 (D10): the in-class initializer gives the field a defined
 +  // value on every path; the upstream copy constructor below did not copy it,
 +  // so a copied KeyProviderOptions (DefaultKeyProviderImpl takes it by value)
 +  // carried an indeterminate value.
 +  bool discard_frame_when_cryptor_not_ready = true;
    KeyDerivationAlgorithm key_derivation_algorithm;
-   KeyProviderOptions()
-       : shared_key(false),
-         ratchet_window_size(0),
-         failure_tolerance(-1),
+   // Length in bits of the AES frame key derived from the key material:
+   // 128 (default, unchanged behaviour) or 256. Every participant in a call
+@@ -65,7 +74,7 @@ struct KeyProviderOptions {
          key_ring_size(DEFAULT_KEYRING_SIZE),
--        discard_frame_when_cryptor_not_ready(false),
-         key_derivation_algorithm(kPBKDF2) {}
+         key_derivation_algorithm(kPBKDF2),
+         key_size(128) {}
 -  KeyProviderOptions(KeyProviderOptions& copy)
 +  KeyProviderOptions(const KeyProviderOptions& copy)
        : shared_key(copy.shared_key),
          ratchet_salt(copy.ratchet_salt),
          uncrypted_magic_bytes(copy.uncrypted_magic_bytes),
-         ratchet_window_size(copy.ratchet_window_size),
-         failure_tolerance(copy.failure_tolerance),
-         key_ring_size(copy.key_ring_size),
-+        discard_frame_when_cryptor_not_ready(
-+            copy.discard_frame_when_cryptor_not_ready),
-         key_derivation_algorithm(copy.key_derivation_algorithm) {}
- };
- 
-@@ -102,6 +113,35 @@ class KeyProvider : public webrtc::RefCountInterface {
+@@ -115,6 +124,35 @@ class KeyProvider : public webrtc::RefCountInterface {
    virtual ~KeyProvider() {}
  };
  
@@ -561,7 +599,7 @@ index 659fab4..da582f5 100644
  class ParticipantKeyHandler : public webrtc::RefCountInterface {
   public:
    struct KeySet : public webrtc::RefCountInterface {
-@@ -131,6 +171,8 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
+@@ -144,6 +182,8 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
      clone->crypto_key_ring_ = crypto_key_ring_;
      clone->current_key_index_ = current_key_index_;
      clone->has_valid_key_ = has_valid_key_;
@@ -570,7 +608,7 @@ index 659fab4..da582f5 100644
      return clone;
    }
  
-@@ -204,6 +246,7 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
+@@ -217,6 +257,7 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
      if (key_index >= 0) {
        current_key_index_ = key_index % crypto_key_ring_.size();
      }
@@ -578,7 +616,7 @@ index 659fab4..da582f5 100644
      // Q-Audion (strict): AES-256-GCM only. Material shorter than 32 bytes is
      // refused and the slot is emptied instead of deriving a weaker (128-bit)
      // key - encryptFrame()/decryptFrame() then hit kMissingKey and DROP the
-@@ -211,13 +254,45 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
+@@ -224,13 +265,45 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
      if (password.size() < 32) {
        RTC_LOG(LS_ERROR) << "FrameCryptor: key material shorter than 32 bytes "
                              "refused (Q-Audion strict AES-256-only policy)";
@@ -626,7 +664,7 @@ index 659fab4..da582f5 100644
    bool DecryptionFailure() {
      webrtc::MutexLock lock(&mutex_);
      if (key_provider_->options().failure_tolerance < 0) {
-@@ -238,6 +313,27 @@ private:
+@@ -251,6 +324,27 @@ private:
                        const std::vector<uint8_t>& salt,
                        unsigned int optional_length_bits,
                        std::vector<uint8_t>& derived_key);
@@ -654,7 +692,7 @@ index 659fab4..da582f5 100644
   private:
    bool has_valid_key_ = false;
    int decryption_failure_count_ = 0;
-@@ -245,6 +341,14 @@ private:
+@@ -258,6 +352,14 @@ private:
    int current_key_index_ = 0;
    KeyProvider* key_provider_;
    std::vector<webrtc::scoped_refptr<KeySet>> crypto_key_ring_;
@@ -669,7 +707,7 @@ index 659fab4..da582f5 100644
  };
  
  class DefaultKeyProviderImpl : public KeyProvider {
-@@ -480,8 +584,13 @@ class RTC_EXPORT FrameCryptorTransformer
+@@ -504,8 +606,13 @@ class RTC_EXPORT FrameCryptorTransformer
    void encryptFrame(std::unique_ptr<webrtc::TransformableFrameInterface> frame);
    void decryptFrame(std::unique_ptr<webrtc::TransformableFrameInterface> frame);
    void onFrameCryptionStateChanged(FrameCryptionState error);
@@ -684,7 +722,7 @@ index 659fab4..da582f5 100644
  
   private:
    TaskQueueBase* const signaling_thread_;
-@@ -496,7 +605,6 @@ class RTC_EXPORT FrameCryptorTransformer
+@@ -520,7 +627,6 @@ class RTC_EXPORT FrameCryptorTransformer
    std::map<uint32_t, webrtc::scoped_refptr<webrtc::TransformedFrameCallback>>
        sink_callbacks_;
    int key_index_ = 0;
@@ -692,7 +730,7 @@ index 659fab4..da582f5 100644
    webrtc::scoped_refptr<KeyProvider> key_provider_;
    webrtc::scoped_refptr<FrameCryptorTransformerObserver> observer_;
    FrameCryptionState last_enc_error_ = FrameCryptionState::kNew;
-@@ -506,6 +614,10 @@ class RTC_EXPORT FrameCryptorTransformer
+@@ -530,6 +636,10 @@ class RTC_EXPORT FrameCryptorTransformer
    // separate from last_dec_error_ above, which the pre-existing
    // failure_tolerance-gated path still owns unchanged.
    std::atomic<int64_t> last_decrypt_fail_notify_ms_{0};
@@ -704,10 +742,10 @@ index 659fab4..da582f5 100644
  
  class RTC_EXPORT EncryptedPacket : public webrtc::RefCountInterface {
 diff --git a/api/crypto/frame_crypto_transformer_unittest.cc b/api/crypto/frame_crypto_transformer_unittest.cc
-index de63b23..f45f73a 100644
+index c6ca7c6..52ecd6b 100644
 --- a/api/crypto/frame_crypto_transformer_unittest.cc
 +++ b/api/crypto/frame_crypto_transformer_unittest.cc
-@@ -1,16 +1,293 @@
+@@ -1,16 +1,294 @@
  #include "api/crypto/frame_crypto_transformer.h"
  
 +#include <algorithm>
@@ -727,6 +765,7 @@ index de63b23..f45f73a 100644
 +#include "api/frame_transformer_interface.h"
 +#include "api/test/mock_transformable_audio_frame.h"
 +#include "api/test/mock_transformable_video_frame.h"
++#include "common_video/h264/h264_common.h"
 +#include "modules/rtp_rtcp/source/rtp_video_header.h"
  #include "rtc_base/logging.h"
 +#include "rtc_base/thread.h"
@@ -1001,7 +1040,7 @@ index de63b23..f45f73a 100644
  TEST(FrameCryptor, KeyProvider) {
    auto key_options = KeyProviderOptions();
    RTC_LOG(LS_INFO) << "DataPacketCrypt shared_key default: "
-@@ -28,23 +305,22 @@ TEST(FrameCryptor, KeyProvider) {
+@@ -28,23 +306,22 @@ TEST(FrameCryptor, KeyProvider) {
    EXPECT_NE(key_provider, nullptr);
  
    std::string participant_id = "participant_1";
@@ -1033,7 +1072,94 @@ index de63b23..f45f73a 100644
  
    key_handler->RatchetKey(0);
    auto new_keyset = key_handler->GetKeySet(0);
-@@ -62,9 +338,7 @@ TEST(DataPacketCryptor, BasicTest) {
+@@ -53,23 +330,29 @@ TEST(FrameCryptor, KeyProvider) {
+   EXPECT_NE(new_keyset->encryption_key, keyset->encryption_key);
+ }
+ 
+-TEST(FrameCryptor, KeySizeDefaultsTo128) {
+-  auto key_options = KeyProviderOptions();
+-  EXPECT_EQ(key_options.key_size, 128);
+-  EXPECT_EQ(key_options.frame_key_bits(), 128u);
+-  key_options.ratchet_salt =
+-      std::vector<uint8_t>({0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07});
+-  auto key_provider =
+-      webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
+-  key_provider->SetKey("participant_1", 0,
+-                       std::vector<uint8_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+-                                            11, 12, 13, 14, 15});
+-  auto keyset = key_provider->GetKey("participant_1")->GetKeySet(0);
+-  ASSERT_NE(keyset, nullptr);
+-  // Unchanged behaviour: the same 16-byte key as FrameCryptor.KeyProvider.
+-  EXPECT_EQ(keyset->encryption_key,
+-            std::vector<uint8_t>({166, 88, 205, 82, 239, 186, 202, 223, 236,
+-                                  223, 224, 160, 220, 87, 78, 195}));
++// Q-Audion P1: key_size (128 default) is an option the fork's API keeps, but
++// the strict AES-256-only policy ignores it: a key is always 32 bytes and
++// 16-byte material is refused instead of deriving an AES-128 key.
++TEST(FrameCryptor, KeySizeOptionNeverWeakensTheKey) {
++  EXPECT_EQ(KeyProviderOptions().key_size, 128);
++  EXPECT_EQ(KeyProviderOptions().frame_key_bits(), 128u);
++  for (int key_size : {128, 192, 256}) {
++    auto key_options = KeyProviderOptions();
++    key_options.key_size = key_size;
++    key_options.ratchet_salt =
++        std::vector<uint8_t>({0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07});
++    auto key_provider =
++        webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
++    key_provider->SetKey("participant_1", 0, std::vector<uint8_t>(32, 7));
++    auto keyset = key_provider->GetKey("participant_1")->GetKeySet(0);
++    ASSERT_NE(keyset, nullptr) << "key_size " << key_size;
++    EXPECT_EQ(keyset->encryption_key.size(), 32u) << "key_size " << key_size;
++    key_provider->SetKey("participant_2", 0,
++                         std::vector<uint8_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
++                                              11, 12, 13, 14, 15});
++    EXPECT_EQ(key_provider->GetKey("participant_2")->GetKeySet(0), nullptr)
++        << "key_size " << key_size;
++  }
+ }
+ 
+ TEST(FrameCryptor, KeySize256DerivesA32ByteKey) {
+@@ -101,34 +384,19 @@ TEST(FrameCryptor, KeySize256DerivesA32ByteKey) {
+   EXPECT_NE(ratcheted->encryption_key, keyset->encryption_key);
+ }
+ 
+-TEST(FrameCryptor, InvalidKeySizeBehavesAs128) {
+-  auto key_options = KeyProviderOptions();
+-  key_options.key_size = 192;
+-  EXPECT_EQ(key_options.frame_key_bits(), 128u);
+-  key_options.ratchet_salt =
+-      std::vector<uint8_t>({0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07});
+-  auto key_provider =
+-      webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
+-  key_provider->SetKey("participant_1", 0,
+-                       std::vector<uint8_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+-                                            11, 12, 13, 14, 15});
+-  auto keyset = key_provider->GetKey("participant_1")->GetKeySet(0);
+-  ASSERT_NE(keyset, nullptr);
+-  EXPECT_EQ(keyset->encryption_key.size(), 16u);
+-}
+-
+ TEST(FrameCryptor, CopiesKeyProviderOptions) {
+   KeyProviderOptions options;
+-  EXPECT_FALSE(options.discard_frame_when_cryptor_not_ready);
+-  options.discard_frame_when_cryptor_not_ready = true;
++  // P12: the default is to discard frames while the cryptor is not ready.
++  EXPECT_TRUE(options.discard_frame_when_cryptor_not_ready);
++  options.discard_frame_when_cryptor_not_ready = false;
+   options.key_size = 256;
+ 
+   KeyProviderOptions copied(options);
+-  EXPECT_TRUE(copied.discard_frame_when_cryptor_not_ready);
++  EXPECT_FALSE(copied.discard_frame_when_cryptor_not_ready);
+   EXPECT_EQ(copied.key_size, 256);
+ 
+   auto key_provider = make_ref_counted<DefaultKeyProviderImpl>(options);
+-  EXPECT_TRUE(key_provider->options().discard_frame_when_cryptor_not_ready);
++  EXPECT_FALSE(key_provider->options().discard_frame_when_cryptor_not_ready);
+   EXPECT_EQ(key_provider->options().key_size, 256);
+ }
+ 
+@@ -141,9 +409,7 @@ TEST(DataPacketCryptor, BasicTest) {
    EXPECT_NE(key_provider, nullptr);
  
    std::string participant_id = "participant_1";
@@ -1044,7 +1170,7 @@ index de63b23..f45f73a 100644
    auto data_packet_cryptor = webrtc::make_ref_counted<DataPacketCryptor>(
        FrameCryptorTransformer::Algorithm::kAesGcm, key_provider);
    EXPECT_NE(data_packet_cryptor, nullptr);
-@@ -108,9 +382,7 @@ TEST(DataPacketCryptor, BasicTest) {
+@@ -187,9 +453,7 @@ TEST(DataPacketCryptor, BasicTest) {
    EXPECT_FALSE(decrypted_data2.ok());
  
    // set back to previous key
@@ -1055,7 +1181,7 @@ index de63b23..f45f73a 100644
    auto decrypted_data3 =
        data_packet_cryptor->Decrypt(participant_id, encrypted_data.value());
    EXPECT_TRUE(decrypted_data3.ok());
-@@ -141,12 +413,8 @@ TEST(DataPacketCryptor, DifferentKeyProvider) {
+@@ -220,12 +484,8 @@ TEST(DataPacketCryptor, DifferentKeyProvider) {
    EXPECT_NE(key_provider2, nullptr);
  
    std::string participant_id = "participant_1";
@@ -1070,7 +1196,7 @@ index de63b23..f45f73a 100644
  
    auto data_packet_cryptor1 = webrtc::make_ref_counted<DataPacketCryptor>(
        FrameCryptorTransformer::Algorithm::kAesGcm, key_provider1);
-@@ -189,9 +457,7 @@ TEST(DataPacketCryptor, IVGeneration) {
+@@ -268,9 +528,7 @@ TEST(DataPacketCryptor, IVGeneration) {
        webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
  
    std::string participant_id = "participant_1";
@@ -1081,7 +1207,7 @@ index de63b23..f45f73a 100644
    auto data_packet_cryptor = webrtc::make_ref_counted<DataPacketCryptor>(
        FrameCryptorTransformer::Algorithm::kAesGcm, key_provider);
    EXPECT_NE(data_packet_cryptor, nullptr);
-@@ -220,9 +486,7 @@ TEST(KeyProvider, KeyDerivationAlgorithm) {
+@@ -299,9 +557,7 @@ TEST(KeyProvider, KeyDerivationAlgorithm) {
        webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
  
    std::string participant_id = "participant_1";
@@ -1092,7 +1218,7 @@ index de63b23..f45f73a 100644
    auto data_packet_cryptor = webrtc::make_ref_counted<DataPacketCryptor>(
        FrameCryptorTransformer::Algorithm::kAesGcm, key_provider);
    EXPECT_NE(data_packet_cryptor, nullptr);
-@@ -249,7 +513,7 @@ TEST(KeyProvider, KeyRingSizeMaxAcceptsIndex255) {
+@@ -328,7 +584,7 @@ TEST(KeyProvider, KeyRingSizeMaxAcceptsIndex255) {
    auto key_provider =
        webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
  
@@ -1101,7 +1227,7 @@ index de63b23..f45f73a 100644
    EXPECT_TRUE(key_provider->SetSharedKey(255, key));
    EXPECT_EQ(key_provider->ExportSharedKey(255), key);
  }
-@@ -259,7 +523,7 @@ TEST(KeyProvider, GetKeySetReturnsNullptrForOutOfRange) {
+@@ -338,7 +594,7 @@ TEST(KeyProvider, GetKeySetReturnsNullptrForOutOfRange) {
    key_options.shared_key = true;
    auto key_provider =
        webrtc::make_ref_counted<DefaultKeyProviderImpl>(key_options);
@@ -1110,7 +1236,7 @@ index de63b23..f45f73a 100644
  
    auto key_handler = key_provider->GetSharedKey("participant_1");
    ASSERT_NE(key_handler, nullptr);
-@@ -274,4 +538,1101 @@ TEST(KeyProvider, GetKeySetReturnsNullptrForOutOfRange) {
+@@ -353,4 +609,1157 @@ TEST(KeyProvider, GetKeySetReturnsNullptrForOutOfRange) {
    EXPECT_EQ(key_handler->GetKeySet(-2), nullptr);
  }
  
@@ -2077,6 +2203,62 @@ index de63b23..f45f73a 100644
 +  return nullptr;
 +}
 +
++// The fork's H.264 sender re-encrypts an IDR slice with a fresh counter until
++// the (partly encrypted) PPS id still reads as the true one, so a sealed H.264
++// frame may differ from the vector, which was sealed once. Every other frame has
++// to match the vector byte for byte. A different H.264 frame is accepted only if
++// all of these hold, so a sender that gets the emulation-prevention escaping of
++// the IV or the ciphertext wrong is still caught:
++//  - it opens to the plaintext,
++//  - its counter is one of the at most 15 retries after the vector's counter,
++//  - re-escaping its unescaped body gives exactly the frame (canonical escaping),
++//  - it holds exactly the start codes of the plaintext (none from the body).
++size_t CountStartCodes(const std::vector<uint8_t>& v) {
++  size_t n = 0;
++  for (size_t i = 0; i + 2 < v.size(); ++i) {
++    if (v[i] == 0 && v[i + 1] == 0 && v[i + 2] == 1) {
++      ++n;
++      i += 2;
++    }
++  }
++  return n;
++}
++
++void ExpectSealedMatches(Thread* signaling,
++                         const KatFrame& f,
++                         const std::vector<uint8_t>& wire) {
++  if (wire == FromHex(f.wire_hex)) {
++    return;
++  }
++  ASSERT_EQ(f.codec, kKatH264) << f.id << ": sealed bytes differ from the vector";
++  constexpr size_t kHeader = 6;
++  std::vector<uint8_t> opened;
++  ASSERT_TRUE(KatOpen(signaling, f, wire, &opened)) << f.id;
++  const std::vector<uint8_t> plain = FromHex(f.plaintext_hex);
++  EXPECT_EQ(opened, plain) << f.id;
++
++  const std::vector<uint8_t> unescaped = KatUnescape(wire, kHeader);
++  ASSERT_GE(unescaped.size(), kHeader + 14u + 16u) << f.id;
++  auto be32 = [&](size_t off) {
++    return (uint32_t{unescaped[off]} << 24) | (uint32_t{unescaped[off + 1]} << 16) |
++           (uint32_t{unescaped[off + 2]} << 8) | uint32_t{unescaped[off + 3]};
++  };
++  const size_t iv = unescaped.size() - 14;
++  const uint32_t counter = be32(iv + 4) - be32(iv + 8);
++  EXPECT_GE(counter, f.counter) << f.id;
++  EXPECT_LT(counter - f.counter, 16u) << f.id;
++
++  webrtc::Buffer reescaped;
++  reescaped.AppendData(unescaped.data(), kHeader);
++  H264::WriteRbsp(unescaped.data() + kHeader, unescaped.size() - kHeader,
++                  &reescaped);
++  EXPECT_EQ(std::vector<uint8_t>(reescaped.data(),
++                                 reescaped.data() + reescaped.size()),
++            wire)
++      << f.id << ": emulation-prevention escaping is not canonical";
++  EXPECT_EQ(CountStartCodes(wire), CountStartCodes(plain)) << f.id;
++}
++
 +}  // namespace
 +
 +TEST(FrameCryptorKat, VectorFileIsComplete) {
@@ -2101,7 +2283,7 @@ index de63b23..f45f73a 100644
 +  for (const KatFrame& f : kKatCases) {
 +    std::vector<uint8_t> wire;
 +    ASSERT_TRUE(KatSeal(signaling.get(), f, &wire)) << f.id;
-+    EXPECT_EQ(wire, FromHex(f.wire_hex)) << f.id;
++    ExpectSealedMatches(signaling.get(), f, wire);
 +  }
 +}
 +
@@ -2114,7 +2296,7 @@ index de63b23..f45f73a 100644
 +
 +    std::vector<uint8_t> wire;
 +    ASSERT_TRUE(KatSeal(signaling.get(), f, &wire)) << f.id;
-+    EXPECT_EQ(wire, FromHex(f.wire_hex)) << f.id;
++    ExpectSealedMatches(signaling.get(), f, wire);
 +
 +    if (f.codec == kKatH264 && std::strlen(f.wire_unescaped_hex) > 0) {
 +      // The escaped wire differs from the unescaped body (the IV holds 00 00 01
@@ -2212,3 +2394,96 @@ index de63b23..f45f73a 100644
 +#endif  // Q_FRAME_KAT_PRESENT
 +
  }  // namespace webrtc
+diff --git a/api/crypto/h264_pps_id_unittest.cc b/api/crypto/h264_pps_id_unittest.cc
+index 30624e5..e239847 100644
+--- a/api/crypto/h264_pps_id_unittest.cc
++++ b/api/crypto/h264_pps_id_unittest.cc
+@@ -86,12 +86,16 @@ class H264PpsIdTransformTest : public ::testing::Test {
+     KeyProviderOptions options;
+     options.shared_key = true;
+     key_provider_ = make_ref_counted<DefaultKeyProviderImpl>(options);
+-    key_provider_->SetSharedKey(0, std::vector<uint8_t>(16, 0x42));
++    key_provider_->SetSharedKey(0, std::vector<uint8_t>(32, 0x42));
++    // P12: a receiver drops frames carrying one of its own send ssrcs, so the
++    // receiving side gets its own provider (same key).
++    receiver_key_provider_ = make_ref_counted<DefaultKeyProviderImpl>(options);
++    receiver_key_provider_->SetSharedKey(0, std::vector<uint8_t>(32, 0x42));
+     signaling_thread_ = Thread::Create();
+     signaling_thread_->Start();
+     header_.codec = kVideoCodecH264;
+-    sender_ = CreateTransformer(sender_sink_);
+-    receiver_ = CreateTransformer(receiver_sink_);
++    sender_ = CreateTransformer(sender_sink_, key_provider_);
++    receiver_ = CreateTransformer(receiver_sink_, receiver_key_provider_);
+   }
+ 
+   void TearDown() override {
+@@ -105,12 +109,13 @@ class H264PpsIdTransformTest : public ::testing::Test {
+   }
+ 
+   scoped_refptr<FrameCryptorTransformer> CreateTransformer(
+-      scoped_refptr<Sink>& sink) {
++      scoped_refptr<Sink>& sink,
++      scoped_refptr<DefaultKeyProviderImpl> key_provider) {
+     auto transformer =
+         scoped_refptr<FrameCryptorTransformer>(new FrameCryptorTransformer(
+             signaling_thread_.get(), "participant",
+             FrameCryptorTransformer::MediaType::kVideoFrame,
+-            FrameCryptorTransformer::Algorithm::kAesGcm, key_provider_));
++            FrameCryptorTransformer::Algorithm::kAesGcm, key_provider));
+     transformer->SetEnabled(true);
+     sink = make_ref_counted<Sink>();
+     scoped_refptr<FrameTransformerInterface> as_interface = transformer;
+@@ -153,6 +158,7 @@ class H264PpsIdTransformTest : public ::testing::Test {
+   }
+ 
+   scoped_refptr<DefaultKeyProviderImpl> key_provider_;
++  scoped_refptr<DefaultKeyProviderImpl> receiver_key_provider_;
+   std::unique_ptr<Thread> signaling_thread_;
+   scoped_refptr<FrameCryptorTransformer> sender_;
+   scoped_refptr<FrameCryptorTransformer> receiver_;
+diff --git a/api/crypto/sif_payload_unittest.cc b/api/crypto/sif_payload_unittest.cc
+index e65f3a4..3d5ea45 100644
+--- a/api/crypto/sif_payload_unittest.cc
++++ b/api/crypto/sif_payload_unittest.cc
+@@ -20,6 +20,7 @@
+ #include "rtc_base/thread.h"
+ #include "test/gmock.h"
+ #include "test/gtest.h"
++#include "rtc_base/qaudion_tuning.h"
+ 
+ namespace webrtc {
+ namespace {
+@@ -206,6 +207,14 @@ class SifTransformTest : public ::testing::Test {
+ };
+ 
+ TEST_F(SifTransformTest, ForwardsServerBlankFrameWithoutKeyAndStripsTrailer) {
++  if (!qaudion::MagicBytesBypassAllowed()) {
++    // Q-Audion P1: the strict transport never lets a trailer skip decryption.
++    Transform(kVp8KeyFrame8x8);
++    EXPECT_FALSE(sink_->event.Wait(TimeDelta::Millis(200)));
++    EXPECT_EQ(sink_->count, 0);
++    EXPECT_TRUE(written_.empty());
++    return;
++  }
+   Transform(kVp8KeyFrame8x8);
+   ASSERT_TRUE(sink_->event.Wait(TimeDelta::Seconds(5)));
+   EXPECT_EQ(sink_->count, 1);
+@@ -221,7 +230,7 @@ TEST_F(SifTransformTest, DropsForeignPayloadCarryingTrailerWithoutKey) {
+ }
+ 
+ TEST_F(SifTransformTest, DropsForeignPayloadCarryingTrailerWithKey) {
+-  key_provider_->SetSharedKey(0, std::vector<uint8_t>(16, 0x42));
++  key_provider_->SetSharedKey(0, std::vector<uint8_t>(32, 0x42));
+   Transform(std::vector<uint8_t>(500, 0x7a));
+   ASSERT_TRUE(observer_->event.Wait(TimeDelta::Seconds(5)));
+   EXPECT_EQ(observer_->last, FrameCryptionState::kDecryptionFailed);
+@@ -232,7 +241,7 @@ TEST_F(SifTransformTest, DropsForeignPayloadCarryingTrailerWithKey) {
+ // An encrypted frame shorter than IV + frame trailer + AES-GCM tag must be
+ // dropped before the transformer computes offsets from its size.
+ TEST_F(SifTransformTest, DropsEncryptedFrameTooShortForIvTrailerAndTag) {
+-  key_provider_->SetSharedKey(0, std::vector<uint8_t>(16, 0x42));
++  key_provider_->SetSharedKey(0, std::vector<uint8_t>(32, 0x42));
+   constexpr size_t kIvLength = 12;
+   constexpr size_t kMinEncryptedSize = kIvLength + 2 + 16;
+   for (size_t size = 1; size < kMinEncryptedSize; ++size) {

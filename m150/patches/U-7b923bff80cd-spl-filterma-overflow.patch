@@ -1,0 +1,46 @@
+Upstream: webrtc 7b923bff80cdd2e86afae32750f61b8f29ceb7e6
+Subject: Avoid integer-overflow in WebRtcSpl_FilterMAFastQ12
+
+diff --git a/common_audio/signal_processing/filter_ma_fast_q12.c b/common_audio/signal_processing/filter_ma_fast_q12.c
+index 57f5929b5a..0ff422fd1f 100644
+--- a/common_audio/signal_processing/filter_ma_fast_q12.c
++++ b/common_audio/signal_processing/filter_ma_fast_q12.c
+@@ -29,7 +29,7 @@ void WebRtcSpl_FilterMAFastQ12(const int16_t* in_ptr,
+                            B_length + length - 1);
+ 
+   for (i = 0; i < length; i++) {
+-    int32_t o = 0;
++    int64_t o = 0;
+ 
+     for (j = 0; j < B_length; j++) {
+       // Negative overflow is permitted here, because this is
+diff --git a/common_audio/signal_processing/signal_processing_unittest.cc b/common_audio/signal_processing/signal_processing_unittest.cc
+index 7495702d28..bc565643f5 100644
+--- a/common_audio/signal_processing/signal_processing_unittest.cc
++++ b/common_audio/signal_processing/signal_processing_unittest.cc
+@@ -510,6 +510,25 @@ TEST(SplTest, FilterTest) {
+                                bStateLow, data_out, bTmp16Low));
+ }
+ 
++TEST(SplTest, FilterMAFastQ12SaturatesAfterOverflow) {
++  const int16_t kCoefficients[] = {32767, 32767, 32767};
++  const int16_t kPositiveInput[] = {32767, 32767, 32767};
++  const int16_t kNegativeInput[] = {-32768, -32768, -32768};
++  int16_t output = 0;
++
++  // The sum is 3221028867. A 32-bit accumulator would wrap and saturate to
++  // the negative limit instead of the positive limit.
++  WebRtcSpl_FilterMAFastQ12(&kPositiveInput[2], &output, kCoefficients,
++                            std::size(kCoefficients), 1);
++  EXPECT_EQ(32767, output);
++
++  // The sum is -3221127168. A 32-bit accumulator would wrap and saturate to
++  // the positive limit instead of the negative limit.
++  WebRtcSpl_FilterMAFastQ12(&kNegativeInput[2], &output, kCoefficients,
++                            std::size(kCoefficients), 1);
++  EXPECT_EQ(-32768, output);
++}
++
+ TEST(SplTest, RandTest) {
+   const int kVectorSize = 4;
+   int16_t BU[] = {3653, 12446, 8525, 30691};

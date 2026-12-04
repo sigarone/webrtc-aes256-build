@@ -1,0 +1,372 @@
+Upstream: webrtc 99e9d87feaa1dbfc16f22aad89d78415983450c1
+Subject: Fix video recovery freeze on RTP seq number wrap
+Adaptation: video/rtp_video_stream_receiver2.cc: the PacketBuffer::ClearTo() argument (unwrapped) set by U-6395da1ed7da is kept; only the ReferenceFinder::ClearTo() call takes the new timestamp argument.
+
+diff --git a/modules/video_coding/rtp_frame_reference_finder.cc b/modules/video_coding/rtp_frame_reference_finder.cc
+index 40c7080159..a24e61e0dd 100644
+--- a/modules/video_coding/rtp_frame_reference_finder.cc
++++ b/modules/video_coding/rtp_frame_reference_finder.cc
+@@ -13,6 +13,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <variant>
+ 
+@@ -162,9 +163,14 @@ RtpFrameReferenceFinder::~RtpFrameReferenceFinder() = default;
+ 
+ RtpFrameReferenceFinder::ReturnVector RtpFrameReferenceFinder::ManageFrame(
+     std::unique_ptr<RtpFrameObject> frame) {
+-  // If we have cleared past this frame, drop it.
++  // Drop frames cleared past -- but only when the 32-bit RTP timestamp also
++  // confirms the frame is older. The 16-bit AheadOf is ambiguous across a
++  // sequence-number wrap after prolonged decode stalls
++  // (issues.webrtc.org/516639936).
+   if (cleared_to_seq_num_ != -1 &&
+-      AheadOf<uint16_t>(cleared_to_seq_num_, frame->first_seq_num())) {
++      AheadOf<uint16_t>(cleared_to_seq_num_, frame->first_seq_num()) &&
++      (!cleared_to_timestamp_.has_value() ||
++       AheadOf<uint32_t>(*cleared_to_timestamp_, frame->RtpTimestamp()))) {
+     return {};
+   }
+ 
+@@ -180,8 +186,10 @@ RtpFrameReferenceFinder::ReturnVector RtpFrameReferenceFinder::PaddingReceived(
+   return frames;
+ }
+ 
+-void RtpFrameReferenceFinder::ClearTo(uint16_t seq_num) {
++void RtpFrameReferenceFinder::ClearTo(uint16_t seq_num,
++                                      std::optional<uint32_t> rtp_timestamp) {
+   cleared_to_seq_num_ = seq_num;
++  cleared_to_timestamp_ = rtp_timestamp;
+   impl_->ClearTo(seq_num);
+ }
+ 
+diff --git a/modules/video_coding/rtp_frame_reference_finder.h b/modules/video_coding/rtp_frame_reference_finder.h
+index 04a3eea76b..3c816741ea 100644
+--- a/modules/video_coding/rtp_frame_reference_finder.h
++++ b/modules/video_coding/rtp_frame_reference_finder.h
+@@ -13,6 +13,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ 
+ #include "absl/container/inlined_vector.h"
+ #include "modules/rtp_rtcp/source/frame_object.h"
+@@ -44,7 +45,9 @@ class RtpFrameReferenceFinder {
+   ReturnVector PaddingReceived(uint16_t seq_num);
+ 
+   // Clear all stashed frames that include packets older than `seq_num`.
+-  void ClearTo(uint16_t seq_num);
++  // `rtp_timestamp`, if set, disambiguates a seq wrap (see ManageFrame).
++  void ClearTo(uint16_t seq_num,
++               std::optional<uint32_t> rtp_timestamp = std::nullopt);
+ 
+  private:
+   void AddPictureIdOffset(ReturnVector& frames);
+@@ -53,6 +56,7 @@ class RtpFrameReferenceFinder {
+   // A frame will be cleared if it contains a packet with a sequence number
+   // older than `cleared_to_seq_num_`.
+   int cleared_to_seq_num_ = -1;
++  std::optional<uint32_t> cleared_to_timestamp_;
+   const int64_t picture_id_offset_;
+   std::unique_ptr<internal::RtpFrameReferenceFinderImpl> impl_;
+ };
+diff --git a/modules/video_coding/rtp_frame_reference_finder_unittest.cc b/modules/video_coding/rtp_frame_reference_finder_unittest.cc
+index 30786990ae..cf025f65b7 100644
+--- a/modules/video_coding/rtp_frame_reference_finder_unittest.cc
++++ b/modules/video_coding/rtp_frame_reference_finder_unittest.cc
+@@ -29,17 +29,22 @@
+ #include "modules/rtp_rtcp/source/frame_object.h"
+ #include "modules/rtp_rtcp/source/rtp_video_header.h"
+ #include "rtc_base/random.h"
++#include "test/gmock.h"
+ #include "test/gtest.h"
+ 
+ namespace webrtc {
+-
+ namespace {
++
++using ::testing::IsEmpty;
++using ::testing::SizeIs;
++
+ std::unique_ptr<RtpFrameObject> CreateFrame(
+     uint16_t seq_num_start,
+     uint16_t seq_num_end,
+     bool keyframe,
+     VideoCodecType codec,
+-    const RTPVideoTypeHeader& video_type_header) {
++    const RTPVideoTypeHeader& video_type_header,
++    uint32_t rtp_timestamp) {
+   RTPVideoHeader video_header;
+   video_header.frame_type = keyframe ? VideoFrameType::kVideoFrameKey
+                                      : VideoFrameType::kVideoFrameDelta;
+@@ -53,7 +58,7 @@ std::unique_ptr<RtpFrameObject> CreateFrame(
+       /*times_nacked=*/0,
+       /*first_packet_received_time=*/std::nullopt,
+       /*last_packet_received_time=*/std::nullopt,
+-      /*rtp_timestamp=*/0,
++      /*rtp_timestamp=*/rtp_timestamp,
+       /*ntp_time_ms=*/0,
+       VideoSendTiming(),
+       /*payload_type=*/0,
+@@ -99,15 +104,24 @@ class TestRtpFrameReferenceFinder : public ::testing::Test {
+                      bool keyframe) {
+     std::unique_ptr<RtpFrameObject> frame =
+         CreateFrame(seq_num_start, seq_num_end, keyframe, kVideoCodecGeneric,
+-                    RTPVideoTypeHeader());
++                    RTPVideoTypeHeader(), /*rtp_timestamp=*/0);
+ 
+     OnCompleteFrames(reference_finder_->ManageFrame(std::move(frame)));
+   }
+ 
++  void InsertGenericWithTimestamp(uint16_t seq_num_start,
++                                  uint16_t seq_num_end,
++                                  bool keyframe,
++                                  uint32_t rtp_timestamp) {
++    OnCompleteFrames(reference_finder_->ManageFrame(
++        CreateFrame(seq_num_start, seq_num_end, keyframe, kVideoCodecGeneric,
++                    RTPVideoTypeHeader(), rtp_timestamp)));
++  }
++
+   void InsertH264(uint16_t seq_num_start, uint16_t seq_num_end, bool keyframe) {
+     std::unique_ptr<RtpFrameObject> frame =
+         CreateFrame(seq_num_start, seq_num_end, keyframe, kVideoCodecH264,
+-                    RTPVideoTypeHeader());
++                    RTPVideoTypeHeader(), /*rtp_timestamp=*/0);
+     OnCompleteFrames(reference_finder_->ManageFrame(std::move(frame)));
+   }
+ 
+@@ -242,6 +256,64 @@ TEST_F(TestRtpFrameReferenceFinder, ClearTo) {
+   EXPECT_EQ(3UL, frames_from_callback_.size());
+ }
+ 
++// Regression: timestamp hybrid prevents dropping wrapped-new frames (site 1).
++TEST_F(TestRtpFrameReferenceFinder, FrameNotDroppedWhenSeqWrapsButTsNewer) {
++  reference_finder_->ClearTo(/*seq_num=*/50000, /*rtp_timestamp=*/1000000);
++  // Genuinely old: seq behind AND timestamp older -> dropped.
++  InsertGenericWithTimestamp(/*seq_num_start=*/49900, /*seq_num_end=*/49901,
++                             /*keyframe=*/true, /*rtp_timestamp=*/910000);
++  EXPECT_THAT(frames_from_callback_, IsEmpty());
++  // Wrapped-new: seq appears behind but timestamp newer -> delivered.
++  InsertGenericWithTimestamp(/*seq_num_start=*/24464, /*seq_num_end=*/24465,
++                             /*keyframe=*/true, /*rtp_timestamp=*/1090000);
++  EXPECT_THAT(frames_from_callback_, SizeIs(1));
++}
++
++// Backwards-compat: seq-only ClearTo still drops.
++TEST_F(TestRtpFrameReferenceFinder, ClearToSeqNumOnlyWithoutTimestamp) {
++  reference_finder_->ClearTo(/*seq_num=*/50000);
++  InsertGeneric(/*seq_num_start=*/49900, /*seq_num_end=*/49901,
++                /*keyframe=*/true);
++  EXPECT_THAT(frames_from_callback_, IsEmpty());
++}
++
++// Regression: stale GoP removal prevents delta drops after seq jump (site 2).
++TEST_F(TestRtpFrameReferenceFinder, DeltasNotDroppedByStaleGopAfterSeqNumJump) {
++  InsertGeneric(/*seq_num_start=*/60'000, /*seq_num_end=*/60'000,
++                /*keyframe=*/true);
++  EXPECT_THAT(frames_from_callback_, SizeIs(1));
++  uint16_t seq_num = 34'464;
++  InsertGeneric(/*seq_num_start=*/seq_num, /*seq_num_end=*/seq_num,
++                /*keyframe=*/true);
++  for (uint16_t i = 1; i <= 140; ++i) {
++    ++seq_num;
++    InsertGeneric(/*seq_num_start=*/seq_num, /*seq_num_end=*/seq_num,
++                  /*keyframe=*/false);
++  }
++  EXPECT_THAT(frames_from_callback_, SizeIs(142));
++}
++
++// Hardening: the stale-GoP removal (site 2) must only erase GoPs that are
++// *far* ahead. A legitimately reordered near-future keyframe is at most a few
++// hundred sequence numbers ahead and must be preserved so its deltas are not
++// dropped. issues.webrtc.org/516639936.
++TEST_F(TestRtpFrameReferenceFinder, NearFutureReorderedGopNotErased) {
++  // Keyframe G arrives slightly ahead.
++  InsertGeneric(/*seq_num_start=*/2000, /*seq_num_end=*/2000,
++                /*keyframe=*/true);
++  // A reordered earlier keyframe K arrives just behind G. With the distance
++  // threshold, processing K must NOT erase the near-future GoP G (only 200
++  // sequence numbers ahead, well within kMaxGopReorderingDistance).
++  InsertGeneric(/*seq_num_start=*/1800, /*seq_num_end=*/1800,
++                /*keyframe=*/true);
++  // Deltas belonging to G must still be delivered (G was not erased).
++  InsertGeneric(/*seq_num_start=*/2001, /*seq_num_end=*/2001,
++                /*keyframe=*/false);
++  InsertGeneric(/*seq_num_start=*/2002, /*seq_num_end=*/2002,
++                /*keyframe=*/false);
++  EXPECT_THAT(frames_from_callback_, SizeIs(4));
++}
++
+ TEST_F(TestRtpFrameReferenceFinder, H264KeyFrameReferences) {
+   uint16_t sn = Rand();
+   InsertH264(sn, sn, true);
+@@ -320,7 +392,7 @@ TEST_F(TestRtpFrameReferenceFinder, Av1FrameNoDependencyDescriptor) {
+   uint16_t sn = 0xFFFF;
+   std::unique_ptr<RtpFrameObject> frame =
+       CreateFrame(/*seq_num_start=*/sn, /*seq_num_end=*/sn, /*keyframe=*/true,
+-                  kVideoCodecAV1, RTPVideoTypeHeader());
++                  kVideoCodecAV1, RTPVideoTypeHeader(), /*rtp_timestamp=*/0);
+ 
+   OnCompleteFrames(reference_finder_->ManageFrame(std::move(frame)));
+ 
+diff --git a/modules/video_coding/rtp_seq_num_only_ref_finder.cc b/modules/video_coding/rtp_seq_num_only_ref_finder.cc
+index 3eda2d74bd..f372c7c090 100644
+--- a/modules/video_coding/rtp_seq_num_only_ref_finder.cc
++++ b/modules/video_coding/rtp_seq_num_only_ref_finder.cc
+@@ -48,6 +48,24 @@ RtpFrameReferenceFinder::ReturnVector RtpSeqNumOnlyRefFinder::ManageFrame(
+ RtpSeqNumOnlyRefFinder::FrameDecision
+ RtpSeqNumOnlyRefFinder::ManageFrameInternal(RtpFrameObject* frame) {
+   if (frame->IsKey()) {
++    // After a large sequence-number jump/wrap (>= half the 16-bit space), a
++    // stale pre-jump GoP appears "ahead" of this keyframe and shadows
++    // upper_bound lookups, causing delta frames to be dropped ("has no GoP")
++    // for 60-150s. Remove such stale GoPs. The distance threshold ensures we
++    // only remove GoPs that are *far* ahead (a stale pre-jump GoP is
++    // ~22000-32768 sequence numbers ahead), while protecting a legitimately
++    // reordered near-future keyframe (at most a few hundred ahead) from being
++    // erased. issues.webrtc.org/516639936.
++    constexpr uint16_t kMaxGopReorderingDistance = 0x2000;  // 8192
++    for (auto it = last_seq_num_gop_.begin(); it != last_seq_num_gop_.end();) {
++      if (AheadOf<uint16_t>(it->first, frame->last_seq_num()) &&
++          ForwardDiff<uint16_t>(frame->last_seq_num(), it->first) >
++              kMaxGopReorderingDistance) {
++        it = last_seq_num_gop_.erase(it);
++      } else {
++        ++it;
++      }
++    }
+     last_seq_num_gop_.insert(std::make_pair(
+         frame->last_seq_num(),
+         std::make_pair(frame->last_seq_num(), frame->last_seq_num())));
+diff --git a/video/rtp_video_stream_receiver2.cc b/video/rtp_video_stream_receiver2.cc
+index 2129d3731d..c2e4f73def 100644
+--- a/video/rtp_video_stream_receiver2.cc
++++ b/video/rtp_video_stream_receiver2.cc
+@@ -996,6 +996,7 @@ void RtpVideoStreamReceiver2::OnCompleteFrames(
+   RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+   for (auto& frame : frames) {
+     last_seq_num_for_pic_id_[frame->Id()] = frame->last_seq_num();
++    last_timestamp_for_pic_id_[frame->Id()] = frame->RtpTimestamp();
+ 
+     last_completed_picture_id_ =
+         std::max(last_completed_picture_id_, frame->Id());
+@@ -1345,19 +1346,26 @@ void RtpVideoStreamReceiver2::FrameContinuous(int64_t picture_id) {
+ void RtpVideoStreamReceiver2::FrameDecoded(int64_t picture_id) {
+   RTC_DCHECK_RUN_ON(&packet_sequence_checker_);
+   int seq_num = -1;
++  std::optional<uint32_t> rtp_timestamp;
+   auto seq_num_it = last_seq_num_for_pic_id_.find(picture_id);
+   if (seq_num_it != last_seq_num_for_pic_id_.end()) {
+     seq_num = seq_num_it->second;
+     last_seq_num_for_pic_id_.erase(last_seq_num_for_pic_id_.begin(),
+                                    ++seq_num_it);
+   }
++  auto ts_it = last_timestamp_for_pic_id_.find(picture_id);
++  if (ts_it != last_timestamp_for_pic_id_.end()) {
++    rtp_timestamp = ts_it->second;
++    last_timestamp_for_pic_id_.erase(last_timestamp_for_pic_id_.begin(),
++                                     ++ts_it);
++  }
+ 
+   if (seq_num != -1) {
+     int64_t unwrapped_rtp_seq_num = rtp_seq_num_unwrapper_.Unwrap(seq_num);
+     packet_infos_.erase(packet_infos_.begin(),
+                         packet_infos_.upper_bound(unwrapped_rtp_seq_num));
+     packet_buffer_.ClearTo(unwrapped_rtp_seq_num);
+-    reference_finder_->ClearTo(seq_num);
++    reference_finder_->ClearTo(seq_num, rtp_timestamp);
+   }
+ }
+ 
+diff --git a/video/rtp_video_stream_receiver2.h b/video/rtp_video_stream_receiver2.h
+index c7cefc0053..8aa6c56bf6 100644
+--- a/video/rtp_video_stream_receiver2.h
++++ b/video/rtp_video_stream_receiver2.h
+@@ -416,6 +416,8 @@ class RtpVideoStreamReceiver2 : public LossNotificationSender,
+ 
+   std::map<int64_t, uint16_t> last_seq_num_for_pic_id_
+       RTC_GUARDED_BY(packet_sequence_checker_);
++  std::map<int64_t, uint32_t> last_timestamp_for_pic_id_
++      RTC_GUARDED_BY(packet_sequence_checker_);
+   video_coding::H264SpsPpsTracker tracker_
+       RTC_GUARDED_BY(packet_sequence_checker_);
+ 
+diff --git a/video/rtp_video_stream_receiver2_unittest.cc b/video/rtp_video_stream_receiver2_unittest.cc
+index 99883642ce..a246bba9b3 100644
+--- a/video/rtp_video_stream_receiver2_unittest.cc
++++ b/video/rtp_video_stream_receiver2_unittest.cc
+@@ -733,6 +733,70 @@ TEST_F(RtpVideoStreamReceiver2Test,
+                                                     video_header, 0);
+ }
+ 
++// Integration test (full receiver path): reproduces the post-congestion video
++// recovery freeze and verifies recovery. After prolonged subscriber-side loss
++// the publisher's RTP sequence number advances past the 16-bit half-range while
++// the receiver is stalled. When media resumes, the fresh keyframe lands at a
++// sequence number that appears "behind" the pre-stall GoP in modular
++// arithmetic; the stale GoP then shadows reference lookups and every
++// post-recovery delta frame is silently dropped ("has no GoP"), so video stays
++// frozen for 60-150s even though complete frames are arriving. This drives
++// packets through the whole receiver (packet buffer -> frame assembly ->
++// reference finder) and asserts frames keep flowing after the jump.
++// issues.webrtc.org/516639936.
++TEST_F(RtpVideoStreamReceiver2Test, RecoversAfterLargeSequenceNumberJump) {
++  const CopyOnWriteBuffer data("1234");
++  // Every frame carries the same payload so the mock's bitstream check passes
++  // for all of them and we can assert on the delivered-frame count.
++  mock_on_complete_frame_callback_.AppendExpectedBitstream(data.data(),
++                                                           data.size());
++
++  auto inject = [&](uint16_t seq, uint32_t rtp_timestamp, bool keyframe) {
++    RtpPacketReceived rtp_packet;
++    rtp_packet.SetPayloadType(kPayloadType);
++    rtp_packet.SetSequenceNumber(seq);
++    rtp_packet.SetTimestamp(rtp_timestamp);
++    rtp_packet.SetSsrc(kSsrc);
++    RTPVideoHeader video_header = GetGenericVideoHeader(
++        keyframe ? VideoFrameType::kVideoFrameKey
++                 : VideoFrameType::kVideoFrameDelta);
++    rtp_video_stream_receiver_->OnReceivedPayloadData(data, rtp_packet,
++                                                      video_header,
++                                                      /*times_nacked=*/0);
++  };
++
++  // 4 pre-stall frames (1 key + 3 delta) and 141 post-recovery frames
++  // (1 key + 140 delta) must all be delivered. The freeze needs >100
++  // post-recovery deltas to manifest: the finder's routine
++  // (last_seq_num - 100) cleanup eventually erases the new keyframe's GoP,
++  // leaving only the stale wrapped GoP, after which every further delta is
++  // dropped ("has no GoP"). Before the fix the delivered count was ~105.
++  EXPECT_CALL(mock_on_complete_frame_callback_, DoOnCompleteFrame).Times(145);
++
++  // Pre-stall stream: keyframe followed by a few deltas. Start high so the
++  // post-recovery sequence number wraps past 0. This reproduces the real-world
++  // condition: the stale pre-stall GoP then sorts numerically *after* the new
++  // keyframe and survives the reference finder's routine lower_bound cleanup,
++  // so only the stale-GoP removal can clear it.
++  uint16_t seq = 60'000;
++  uint32_t ts = 90'000;
++  inject(seq, ts, /*keyframe=*/true);
++  for (int i = 0; i < 3; ++i) {
++    inject(++seq, ts += 3'000, /*keyframe=*/false);
++  }
++
++  // Prolonged congestion: when media resumes the sequence number has advanced
++  // past the half-range (+40000, wrapping past 0 to ~34467) and the timestamp
++  // has advanced with it. A fresh (PLI-triggered) keyframe arrives, followed
++  // by delta frames.
++  seq += 40'000;
++  ts += 40'000u * 3'000u;
++  inject(seq, ts, /*keyframe=*/true);
++  for (int i = 0; i < 140; ++i) {
++    inject(++seq, ts += 3'000, /*keyframe=*/false);
++  }
++}
++
+ TEST_F(RtpVideoStreamReceiver2Test,
+        NoInfiniteRecursionOnEncapsulatedRedPacket) {
+   const std::vector<uint8_t> data({

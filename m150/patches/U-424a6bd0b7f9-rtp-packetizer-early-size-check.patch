@@ -1,0 +1,159 @@
+Upstream: webrtc 424a6bd0b7f93659204ecccff1d61d63c25937e2
+Subject: Move oversized payload size check earlier in rtp packetizer
+Adaptation: Applied after fc6666263eaf: the early size check follows limits.Sanitize() (both kept). modules/rtp_rtcp/BUILD.gn takes the absl nullability dependency only; the test target hunks do not exist in the M150 layout.
+
+diff --git a/modules/rtp_rtcp/BUILD.gn b/modules/rtp_rtcp/BUILD.gn
+index 9f0f409ab7..c49f9e6e17 100644
+--- a/modules/rtp_rtcp/BUILD.gn
++++ b/modules/rtp_rtcp/BUILD.gn
+@@ -351,6 +351,7 @@ rtc_library("rtp_rtcp") {
+     "../video_coding:codec_globals_headers",
+     "//third_party/abseil-cpp/absl/algorithm:container",
+     "//third_party/abseil-cpp/absl/base:core_headers",
++    "//third_party/abseil-cpp/absl/base:nullability",
+     "//third_party/abseil-cpp/absl/container:inlined_vector",
+     "//third_party/abseil-cpp/absl/functional:any_invocable",
+     "//third_party/abseil-cpp/absl/memory",
+diff --git a/modules/rtp_rtcp/source/rtp_format.cc b/modules/rtp_rtcp/source/rtp_format.cc
+index e970db4407..9e6b9acb2c 100644
+--- a/modules/rtp_rtcp/source/rtp_format.cc
++++ b/modules/rtp_rtcp/source/rtp_format.cc
+@@ -16,6 +16,7 @@
+ #include <span>
+ #include <vector>
+ 
++#include "absl/base/nullability.h"
+ #include "modules/rtp_rtcp/source/rtp_format_h264.h"
+ #include "modules/rtp_rtcp/source/rtp_format_video_generic.h"
+ #include "modules/rtp_rtcp/source/rtp_format_vp8.h"
+@@ -32,14 +33,29 @@
+ #endif
+ 
+ namespace webrtc {
++namespace {
++class EmptyRtpPacketizer : public RtpPacketizer {
++ public:
++  size_t NumPackets() const override { return 0; }
++  bool NextPacket(RtpPacketToSend* packet) override { return false; }
++};
++}  // namespace
+ 
+-std::unique_ptr<RtpPacketizer> RtpPacketizer::Create(
++absl_nonnull std::unique_ptr<RtpPacketizer> RtpPacketizer::Create(
+     PacketizationFormat format,
+     std::span<const uint8_t> payload,
+     PayloadSizeLimits limits,
+     // Codec-specific details.
+     const RTPVideoHeader& rtp_video_header) {
+   limits = limits.Sanitize();
++  if (payload.empty() ||
++      SafeGt(payload.size(), limits.max_payload_len * 0x7000)) {
++    // Do not support frames that are so large they need almost half of the RTP
++    // sequence number space. With MTU ~= 1.2KB that puts a limit of ~34MB on a
++    // single frame. Sending such large frames over RTP is likely impractical.
++    return std::make_unique<EmptyRtpPacketizer>();
++  }
++
+   using enum PacketizationFormat;
+   switch (format) {
+     case kRaw: {
+@@ -88,13 +104,6 @@ std::vector<int> RtpPacketizer::SplitAboutEqually(
+   RTC_DCHECK_GE(limits.last_packet_reduction_len, 0);
+ 
+   std::vector<int> result;
+-  if (payload_size == 0 ||
+-      SafeGt(payload_size, limits.max_payload_len * 0x7000)) {
+-    // Do not support frames that are so large they need almost half of the RTP
+-    // sequence number space. With MTU ~= 1.2KB that puts a limit of ~34MB on a
+-    // single frame. Sending such large frames over RTP is likely impractical.
+-    return result;
+-  }
+   int payload_len = static_cast<int>(payload_size);
+ 
+   if (limits.max_payload_len >=
+diff --git a/modules/rtp_rtcp/source/rtp_format.h b/modules/rtp_rtcp/source/rtp_format.h
+index 05698b87be..fe908fc5da 100644
+--- a/modules/rtp_rtcp/source/rtp_format.h
++++ b/modules/rtp_rtcp/source/rtp_format.h
+@@ -19,6 +19,7 @@
+ #include <span>
+ #include <vector>
+ 
++#include "absl/base/nullability.h"
+ #include "modules/rtp_rtcp/source/rtp_video_header.h"
+ 
+ namespace webrtc {
+@@ -56,7 +57,7 @@ class RtpPacketizer {
+     kVP9,
+     kAV1,
+   };
+-  static std::unique_ptr<RtpPacketizer> Create(
++  static absl_nonnull std::unique_ptr<RtpPacketizer> Create(
+       PacketizationFormat format,
+       std::span<const uint8_t> payload,
+       PayloadSizeLimits limits,
+diff --git a/modules/rtp_rtcp/source/rtp_format_unittest.cc b/modules/rtp_rtcp/source/rtp_format_unittest.cc
+index 2277d0914b..1f7f32ca50 100644
+--- a/modules/rtp_rtcp/source/rtp_format_unittest.cc
++++ b/modules/rtp_rtcp/source/rtp_format_unittest.cc
+@@ -10,9 +10,13 @@
+ 
+ #include "modules/rtp_rtcp/source/rtp_format.h"
+ 
++#include <cstdint>
++#include <memory>
+ #include <vector>
+ 
+ #include "absl/algorithm/container.h"
++#include "api/video/video_frame_type.h"
++#include "modules/rtp_rtcp/source/rtp_video_header.h"
+ #include "test/gmock.h"
+ #include "test/gtest.h"
+ 
+@@ -25,6 +29,7 @@ using ::testing::Gt;
+ using ::testing::IsEmpty;
+ using ::testing::Le;
+ using ::testing::Not;
++using ::testing::NotNull;
+ using ::testing::SizeIs;
+ 
+ // Calculate difference between largest and smallest packets respecting sizes
+@@ -231,19 +236,33 @@ TEST(RtpPacketizerSplitAboutEqually,
+   EXPECT_THAT(RtpPacketizer::SplitAboutEqually(20, limits), ElementsAre(9, 11));
+ }
+ 
+-TEST(RtpPacketizerSplitAboutEqually, RejectsZeroSize) {
++TEST(RtpPacketizerTest, RejectsZeroSize) {
+   RtpPacketizer::PayloadSizeLimits limits;
+   limits.max_payload_len = 1200;
++  RTPVideoHeader video_header;
++  video_header.frame_type = VideoFrameType::kVideoFrameKey;
+ 
+-  EXPECT_THAT(RtpPacketizer::SplitAboutEqually(0, limits), IsEmpty());
++  std::unique_ptr<RtpPacketizer> packetizer =
++      RtpPacketizer::Create(RtpPacketizer::PacketizationFormat::kGeneric,
++                            /*payload=*/{}, limits, video_header);
++
++  ASSERT_THAT(packetizer, NotNull());
++  EXPECT_EQ(packetizer->NumPackets(), 0u);
+ }
+ 
+-TEST(RtpPacketizerSplitAboutEqually, RejectsHugeSize) {
++TEST(RtpPacketizerTest, RejectsHugeSize) {
+   RtpPacketizer::PayloadSizeLimits limits;
+   limits.max_payload_len = 1200;
++  RTPVideoHeader video_header;
++  video_header.frame_type = VideoFrameType::kVideoFrameKey;
++  const uint8_t kPayload[40'000'000] = {};
++
++  std::unique_ptr<RtpPacketizer> packetizer =
++      RtpPacketizer::Create(RtpPacketizer::PacketizationFormat::kGeneric,
++                            kPayload, limits, video_header);
+ 
+-  EXPECT_THAT(RtpPacketizer::SplitAboutEqually(0xFFFF'FFFF, limits), IsEmpty());
+-  EXPECT_THAT(RtpPacketizer::SplitAboutEqually(40'000'000, limits), IsEmpty());
++  ASSERT_THAT(packetizer, NotNull());
++  EXPECT_EQ(packetizer->NumPackets(), 0u);
+ }
+ 
+ TEST(RtpPacketizerSplitAboutEqually, RejectsZeroMaxPayloadLen) {

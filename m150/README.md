@@ -38,13 +38,25 @@ m150/ios/reclaim-disk.sh
 m150/ios/check-dsym-uuids.sh
 ```
 
+## Source pin and upstream fixes (2026-12-04)
+
+The pin moved from `ba469aa2093b` to the head of `webrtc-sdk/webrtc` `m150_release`
+(`a6e44487fb2a`, fork tag `a6e44487fb2a-qaudion-m150`). DEPS is identical at both commits, so the
+`third_party`, BoringSSL and Opus pins did not change. Rolling back means checking out the commit
+before this change (the old tag still exists on the fork).
+
+Where a fork commit overlaps a patch of the series, the stricter behaviour is kept; the header of
+P1, P3 and P12 lists each decision. `m150/patches/U-*.patch` are upstream commits applied
+one commit per file (the header names the upstream commit, its subject and any adaptation); they are
+applied after P1-P15 (`m150/series`).
+
 ## Pins (all resolved 2026-09-28, from webrtc-sdk/webrtc's own DEPS at the
 commit below - re-derive with the commands in "Re-deriving the pins" if the
 source author ever moves `webrtc_ref`)
 
 | What | Value |
 |---|---|
-| `webrtc-sdk/webrtc` (m150_release) | `ba469aa2093ba950066258ca0a59a6fbd1295582` |
+| `webrtc-sdk/webrtc` (m150_release) | `a6e44487fb2a1bf9d6e741fe25cb21d21d478215` |
 | `third_party/boringssl/src` | `f91f1447397c6719f9774dfb8e67329378e1f3d3` |
 | `third_party/opus/src` | `55513e81d8f606bd75d0ff773d2144e5f2a732f5` |
 | Opus DNN weights tarball | `https://media.xiph.org/opus/models/opus_data-160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58.tar.gz` |
@@ -87,7 +99,7 @@ T1/T2 tests can run.)
 
 1. The repo owner must have already run Appendix B of `webrtc-plan.md`
    (`gh repo sync sigarone/webrtc -b m150_release` + create the
-   `ba469aa2093b-qaudion-m150` tag) - **this pipeline cannot do that itself**
+   `a6e44487fb2a-qaudion-m150` tag) - **this pipeline cannot do that itself**
    (no push access from CI, and this session had none either - see "What the
    orchestrator must do publicly" below).
 2. Actions -> `build-webrtc-android-m150-hardened` (or `-ios-`) -> Run
@@ -157,7 +169,7 @@ only; T12: P13 Opus band ceiling through the real encoder).
 ## What the orchestrator must do publicly (this session did NOT do any of this)
 
 - Run Appendix B (`gh repo sync sigarone/webrtc -b m150_release` +
-  create tag `ba469aa2093b-qaudion-m150` via the Git Data API) on the real
+  create tag `a6e44487fb2a-qaudion-m150` via the Git Data API) on the real
   `sigarone/webrtc` fork.
 - Push this branch (`m150-ci`) and open/merge whatever PR review process is
   normally used, then dispatch `test-webrtc-m150-patches` first.

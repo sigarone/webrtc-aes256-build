@@ -13,6 +13,8 @@
 #   'third_party'  -> apply inside <src>/third_party (the split DEPS repo)
 #   'third_party/opus/src' or 'third_party/boringssl/src' -> those repos,
 #     if a patch ever needs to touch vendored Opus/BoringSSL directly.
+#   'third_party/dav1d/libdav1d', 'third_party/libvpx/source/libvpx', 'third_party/libyuv'
+#     -> those dependency checkouts (U-<dep>-* backports).
 #   'build'        -> apply inside <src>/build (the separate depot_tools
 #     'build' repo, DEPS 'src/build' - e.g. P10, which pins javac's
 #     --release level for the Android AAR's classes.jar).
@@ -74,6 +76,9 @@ resolve_dir() {
     third_party/opus/src) printf '%s\n' "$SRC/third_party/opus/src" ;;
     third_party/boringssl/src) printf '%s\n' "$SRC/third_party/boringssl/src" ;;
     build) printf '%s\n' "$SRC/build" ;;
+    third_party/dav1d/libdav1d) printf '%s\n' "$SRC/third_party/dav1d/libdav1d" ;;
+    third_party/libvpx/source/libvpx) printf '%s\n' "$SRC/third_party/libvpx/source/libvpx" ;;
+    third_party/libyuv) printf '%s\n' "$SRC/third_party/libyuv" ;;
     *) return 1 ;;
   esac
 }
@@ -106,7 +111,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   d=$1
   p=$2
   if ! ROOT=$(resolve_dir "$d"); then
-    echo "::error::apply-series: series line has an unknown dir '$d' (want '.', 'third_party', 'third_party/opus/src', 'third_party/boringssl/src' or 'build')" >&2
+    echo "::error::apply-series: series line has an unknown dir '$d' (want '.', 'third_party', 'third_party/opus/src', 'third_party/boringssl/src', 'third_party/dav1d/libdav1d', 'third_party/libvpx/source/libvpx', 'third_party/libyuv' or 'build')" >&2
     exit 2
   fi
   if ! safe_name "$p"; then

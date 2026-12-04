@@ -1,0 +1,110 @@
+Upstream: webrtc baa2ec637575f2d06bb29902c27857a68119d37a
+Subject: Bound multiopus stream counts before allocating
+
+diff --git a/api/audio_codecs/opus/audio_decoder_multi_channel_opus_config.h b/api/audio_codecs/opus/audio_decoder_multi_channel_opus_config.h
+index 0bb7c431e5..523e5ee1bf 100644
+--- a/api/audio_codecs/opus/audio_decoder_multi_channel_opus_config.h
++++ b/api/audio_codecs/opus/audio_decoder_multi_channel_opus_config.h
+@@ -43,6 +43,11 @@ struct AudioDecoderMultiChannelOpusConfig {
+     if (channel_mapping.size() != static_cast<size_t>(num_channels)) {
+       return false;
+     }
++    // Bound `num_streams`, and thereby `coupled_streams`, before they are
++    // summed below so that the sum can't overflow.
++    if (num_streams >= 255) {
++      return false;
++    }
+ 
+     // Every mono stream codes one channel, every coupled stream codes two. This
+     // is the total coded channel count:
+diff --git a/api/audio_codecs/opus/audio_encoder_multi_channel_opus_config.cc b/api/audio_codecs/opus/audio_encoder_multi_channel_opus_config.cc
+index 1e9d0f5b13..385a9a848c 100644
+--- a/api/audio_codecs/opus/audio_encoder_multi_channel_opus_config.cc
++++ b/api/audio_codecs/opus/audio_encoder_multi_channel_opus_config.cc
+@@ -39,10 +39,20 @@ bool AudioEncoderMultiChannelOpusConfig::IsOk() const {
+   if (channel_mapping.size() != static_cast<size_t>(num_channels)) {
+     return false;
+   }
++  // Bound `num_streams`, and thereby `coupled_streams`, before they are summed
++  // below so that the sum can't overflow.
++  if (num_streams >= 255) {
++    return false;
++  }
+ 
+   // Every mono stream codes one channel, every coupled stream codes two. This
+   // is the total coded channel count:
+   const int max_coded_channel = num_streams + coupled_streams;
++  // Check the upper bounds before `max_coded_channel` is used to size
++  // `coded_channels_to_input_channels` below.
++  if (num_channels > 255 || max_coded_channel >= 255) {
++    return false;
++  }
+   for (const auto& x : channel_mapping) {
+     // Coded channels >= max_coded_channel don't exist. Except for 255, which
+     // tells Opus to ignore input channel x.
+@@ -80,9 +90,6 @@ bool AudioEncoderMultiChannelOpusConfig::IsOk() const {
+     }
+   }
+ 
+-  if (num_channels > 255 || max_coded_channel >= 255) {
+-    return false;
+-  }
+   return true;
+ }
+ 
+diff --git a/modules/audio_coding/codecs/opus/audio_decoder_multi_channel_opus_unittest.cc b/modules/audio_coding/codecs/opus/audio_decoder_multi_channel_opus_unittest.cc
+index a872c3ed77..0eee6094f3 100644
+--- a/modules/audio_coding/codecs/opus/audio_decoder_multi_channel_opus_unittest.cc
++++ b/modules/audio_coding/codecs/opus/audio_decoder_multi_channel_opus_unittest.cc
+@@ -77,6 +77,17 @@ TEST(AudioDecoderMultiOpusTest, InvalidChannelMappings) {
+   }
+ }
+ 
++TEST(AudioDecoderMultiOpusTest, TooLargeStreamCountsAreRejected) {
++  // num_streams + coupled_streams overflows int.
++  const SdpAudioFormat sdp_format("multiopus", 48000, 1,
++                                  {{"channel_mapping", "255"},
++                                   {"coupled_streams", "1"},
++                                   {"num_streams", "2147483647"}});
++  const std::optional<AudioDecoderMultiChannelOpus::Config> decoder_config =
++      AudioDecoderMultiChannelOpus::SdpToConfig(sdp_format);
++  EXPECT_FALSE(decoder_config.has_value());
++}
++
+ TEST(AudioDecoderMultiOpusTest, ValidSdpToConfigProducesCorrectConfig) {
+   const SdpAudioFormat sdp_format("multiopus", 48000, 4,
+                                   {{"channel_mapping", "3,1,2,0"},
+diff --git a/modules/audio_coding/codecs/opus/audio_encoder_multi_channel_opus_unittest.cc b/modules/audio_coding/codecs/opus/audio_encoder_multi_channel_opus_unittest.cc
+index 67c860dfa4..5e7ed070bf 100644
+--- a/modules/audio_coding/codecs/opus/audio_encoder_multi_channel_opus_unittest.cc
++++ b/modules/audio_coding/codecs/opus/audio_encoder_multi_channel_opus_unittest.cc
+@@ -89,6 +89,29 @@ TEST(AudioEncoderMultiOpusTest, CheckConfigValidity) {
+   }
+ }
+ 
++TEST(AudioEncoderMultiOpusTest, TooLargeStreamCountsAreRejected) {
++  {
++    // Far more streams than Opus supports.
++    const SdpAudioFormat sdp_format("multiopus", 48000, 1,
++                                    {{"channel_mapping", "0"},
++                                     {"coupled_streams", "0"},
++                                     {"num_streams", "2000000000"}});
++    const std::optional<AudioEncoderMultiChannelOpus::Config> encoder_config =
++        AudioEncoderMultiChannelOpus::SdpToConfig(sdp_format);
++    EXPECT_FALSE(encoder_config.has_value());
++  }
++  {
++    // num_streams + coupled_streams overflows int.
++    const SdpAudioFormat sdp_format("multiopus", 48000, 1,
++                                    {{"channel_mapping", "255"},
++                                     {"coupled_streams", "1"},
++                                     {"num_streams", "2147483647"}});
++    const std::optional<AudioEncoderMultiChannelOpus::Config> encoder_config =
++        AudioEncoderMultiChannelOpus::SdpToConfig(sdp_format);
++    EXPECT_FALSE(encoder_config.has_value());
++  }
++}
++
+ TEST(AudioEncoderMultiOpusTest, ConfigValuesAreParsedCorrectly) {
+   SdpAudioFormat sdp_format({"multiopus",
+                              48000,
