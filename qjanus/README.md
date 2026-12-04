@@ -5,7 +5,7 @@ one Janus binary that terminates exactly the transport level of the 1:1 calls an
 
 - DTLS 1.3 only, `X25519MLKEM768` (0x11EC) required, `TLS_AES_256_GCM_SHA384` only, SRTP `AEAD_AES_256_GCM` only.
   Checked after every handshake; anything else gets alert 71 and is hung up at once (fail closed).
-- Built from pinned sources (`build/pins.env`): Janus v1.4.2, BoringSSL `f91f1447`, libsrtp 2.8.1 on the
+- Built from pinned sources (`build/pins.env`): Janus v1.4.5, BoringSSL `f91f1447`, libsrtp 2.8.2 on the
   BoringSSL backend, libnice 0.1.24 (GnuTLS), libwebsockets (no TLS library). The only TLS/crypto code in the
   process is the static BoringSSL; the build fails if a system `libssl`/`libcrypto` is linked.
 - Only the VideoRoom plugin and the HTTP + WebSockets transports. No data channels, no other plugins or
@@ -24,7 +24,7 @@ Target: Ubuntu 24.04 x86_64 (glibc 2.39), systemd. Everything below runs as root
 | Path | What |
 |---|---|
 | `build/` | pinned dependency + Janus build, packaging, linkage and clean-container checks (used by the workflow) |
-| `patches/` | the seven patches applied to pristine Janus v1.4.2 (DTLS policy, log scrubber and no session token in any log line, `info` without addresses, WebSockets without TLS, no recordings, build guard for AES-GCM, publisher join token bound to the pseudonym) |
+| `patches/` | the eight patches applied to pristine Janus v1.4.5 (DTLS policy, log scrubber and no session token in any log line, `info` without addresses, WebSockets without TLS, no recordings, build guard for AES-GCM, publisher join token bound to the pseudonym) |
 | `CHANGELOG.md` | release notes per version (the workflow publishes the section of the released version) |
 | `conf/*.jcfg.tmpl` | config templates, rendered at every service start; nothing is edited per node |
 | `conf/Caddyfile.example` | the Caddy block that publishes the client API |
@@ -179,7 +179,7 @@ in `/run/qjanus` (0700, service user). No secret is ever on a command line.
 Core settings (spec section 6): `token_auth=true` (sha256), `string_ids=true`, `admin_key`,
 `lock_rtp_forward=true`, `rtp_port_range=20000-20999`, `ice_lite=true`, `ice_tcp=false`,
 `ice_enforce_list=<QJANUS_ICE_ENFORCE_IFACE>` (plus `ice_ignore_list=vmnet,docker,veth,br-,virbr,lxc,wg,tailscale,qvpn,lo`
-as belt and braces: Janus v1.4.2 ignores that list for interface names while an enforce list is set and logs one warning
+as belt and braces: Janus v1.4.5 ignores that list for interface names while an enforce list is set and logs one warning
 per entry at start), `dtls_mtu=1200`,
 `min_nack_queue=500`, `twcc_period=200`, `session_timeout=60`, `reclaim_session_timeout=20`, IPv6 on, no static rooms,
 Admin API off. Log level 4 (INFO): nothing identifying is written at any level (patch `0002-log-scrub.patch`).

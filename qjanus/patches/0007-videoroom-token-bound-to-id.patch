@@ -1,8 +1,8 @@
 diff --git a/src/plugins/janus_videoroom.c b/src/plugins/janus_videoroom.c
-index 074d750..2189bd0 100644
+index a47a15f6..756d48e8 100644
 --- a/src/plugins/janus_videoroom.c
 +++ b/src/plugins/janus_videoroom.c
-@@ -9579,6 +9579,28 @@ static void janus_videoroom_hangup_media_internal(gpointer session_data) {
+@@ -9606,6 +9606,28 @@ static void janus_videoroom_hangup_media_internal(gpointer session_data) {
  	g_atomic_int_set(&session->hangingup, 0);
  }
  
@@ -31,7 +31,7 @@ index 074d750..2189bd0 100644
  /* Thread to handle incoming messages */
  static void *janus_videoroom_handler(void *data) {
  	JANUS_LOG(LOG_VERB, "Joining VideoRoom handler thread\n");
-@@ -9700,6 +9722,16 @@ static void *janus_videoroom_handler(void *data) {
+@@ -9727,6 +9749,16 @@ static void *janus_videoroom_handler(void *data) {
  			const char *ptype_text = json_string_value(ptype);
  			if(!strcasecmp(ptype_text, "publisher")) {
  				JANUS_LOG(LOG_VERB, "Configuring new publisher\n");

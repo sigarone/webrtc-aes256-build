@@ -43,7 +43,7 @@ int main(void) {
 	check("from 192.168.10.20:8188 ok", "from xxx.xxx.xx.xx:8188 ok");
 	check("bind 0.0.0.0:8088", "bind x.x.x.x:8088");
 	check("(203.0.113.7)", "(xxx.x.xxx.x)");
-	check("Janus 1.4.2 libsrtp2 2.8.1 glib 2.80.0 nice 0.1.24", "Janus 1.4.2 libsrtp2 2.8.1 glib 2.80.0 nice 0.1.24");
+	check("Janus 1.4.5 libsrtp2 2.8.2 glib 2.80.0 nice 0.1.24", "Janus 1.4.5 libsrtp2 2.8.2 glib 2.80.0 nice 0.1.24");
 	check("v1.2.3.4.5 build", "v1.2.3.4.5 build");
 	check("1234.5.6.7", "1234.5.6.7");
 	check("a1.2.3.4", "a1.2.3.4");

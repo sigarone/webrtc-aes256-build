@@ -1,11 +1,11 @@
 diff --git a/src/record.c b/src/record.c
-index 6913a33..87d3f09 100644
+index 2e1b0ea8..7da53386 100644
 --- a/src/record.c
 +++ b/src/record.c
-@@ -87,6 +87,12 @@ janus_recorder *janus_recorder_create(const char *dir, const char *codec, const
- 	return janus_recorder_create_full(dir, codec, NULL, filename);
- }
- janus_recorder *janus_recorder_create_full(const char *dir, const char *codec, const char *fmtp, const char *filename) {
+@@ -91,6 +91,12 @@ janus_recorder *janus_recorder_create_full(const char *dir, const char *codec, c
+ 		JANUS_LOG(LOG_ERR, "Can't use relative paths in recording filenames\n");
+ 		return NULL;
+ 	}
 +	/* qjanus never records anything. The VideoRoom lets a participant ask for a recording, with a
 +	 * file name of its own, in the join request (joinandconfigure) without presenting the room
 +	 * secret that lock_record is meant to demand: the recorder itself is where that is stopped,

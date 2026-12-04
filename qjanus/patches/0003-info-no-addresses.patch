@@ -1,8 +1,8 @@
 diff --git a/src/janus.c b/src/janus.c
-index 028ffe4..0e54b84 100644
+index e264bb5a..751acf76 100644
 --- a/src/janus.c
 +++ b/src/janus.c
-@@ -333,8 +333,6 @@ static json_t *janus_info(const char *transaction) {
+@@ -337,8 +337,6 @@ static json_t *janus_info(const char *transaction) {
  	json_object_set_new(info, "version", json_integer(janus_version));
  	json_object_set_new(info, "version_string", json_string(janus_version_string));
  	json_object_set_new(info, "author", json_string(JANUS_AUTHOR));
@@ -11,7 +11,7 @@ index 028ffe4..0e54b84 100644
  	json_object_set_new(info, "log-to-stdout", janus_log_is_stdout_enabled() ? json_true() : json_false());
  	json_object_set_new(info, "log-to-file", janus_log_is_logfile_enabled() ? json_true() : json_false());
  	if(janus_log_is_logfile_enabled())
-@@ -349,19 +347,7 @@ static json_t *janus_info(const char *transaction) {
+@@ -353,19 +351,7 @@ static json_t *janus_info(const char *transaction) {
  	json_object_set_new(info, "reclaim-session-timeout", json_integer(reclaim_session_timeout));
  	json_object_set_new(info, "candidates-timeout", json_integer(candidates_timeout));
  	json_object_set_new(info, "server-name", json_string(server_name ? server_name : JANUS_SERVER_NAME));
