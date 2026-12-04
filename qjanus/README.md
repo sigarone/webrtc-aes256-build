@@ -24,7 +24,7 @@ Target: Ubuntu 24.04 x86_64 (glibc 2.39), systemd. Everything below runs as root
 | Path | What |
 |---|---|
 | `build/` | pinned dependency + Janus build, packaging, linkage and clean-container checks (used by the workflow) |
-| `patches/` | the seven patches applied to pristine Janus v1.4.5 (DTLS policy, log scrubber and no session token in any log line, `info` without addresses, WebSockets without TLS, no recordings, build guard for AES-GCM, publisher join token bound to the pseudonym) |
+| `patches/` | the eight patches applied to pristine Janus v1.4.5 (DTLS policy, log scrubber and no session token in any log line, `info` without addresses, WebSockets without TLS, no recordings, build guard for AES-GCM, publisher join token bound to the pseudonym) |
 | `CHANGELOG.md` | release notes per version (the workflow publishes the section of the released version) |
 | `conf/*.jcfg.tmpl` | config templates, rendered at every service start; nothing is edited per node |
 | `conf/Caddyfile.example` | the Caddy block that publishes the client API |

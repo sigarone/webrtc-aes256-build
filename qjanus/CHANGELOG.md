@@ -10,8 +10,9 @@ Base updated to Janus v1.4.5 (bounds checks in the RTP header, RTP extension and
 and transport fixes), libsrtp 2.8.2 and libwebsockets 4.5.8.
 
 - The eight patches are the same, rebased. Where upstream now covers the same ground the stricter behaviour of the patch is kept:
-  DTLS groups stay X25519MLKEM768 only (upstream `dtls_pqc` also allows classical groups), and the retransmission timer of an
-  established DTLS 1.3 peer runs until the handshake is idle.
+  a DTLS handshake that does not negotiate X25519MLKEM768 is refused (the upstream `dtls_pqc` option has no effect), and the
+  retransmission timer of an established DTLS 1.3 peer runs until the handshake is idle.
+- Upstream now limits an incoming HTTP or WebSocket message to 1 MB by default.
 
 Upgrade (per node; the DTLS key and fingerprint, the token secret, the admin key and the ICE interface stay):
 
