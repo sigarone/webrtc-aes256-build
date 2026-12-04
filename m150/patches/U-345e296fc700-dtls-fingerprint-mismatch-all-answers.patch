@@ -1,0 +1,37 @@
+Upstream: webrtc 345e296fc7002d6aa8afb60ed1418ad3ea917365
+Subject: Reject DTLS fingerprint mismatches in JsepTransport for all answer types
+Adaptation: Only pc/jsep_transport.cc is taken; the unit-test, BUILD.gn and integration-test hunks do not apply to the M150 layout and are dropped.
+
+diff --git a/pc/jsep_transport.cc b/pc/jsep_transport.cc
+index 86ca0a28d1..7e911a2305 100644
+--- a/pc/jsep_transport.cc
++++ b/pc/jsep_transport.cc
+@@ -430,7 +430,7 @@ RTCError JsepTransport::NegotiateAndSetDtlsParameters(
+       local_description_->transport_desc.identity_fingerprint.get();
+   SSLFingerprint* remote_fp =
+       remote_description_->transport_desc.identity_fingerprint.get();
+-  if (remote_fp && local_fp) {
++  if (remote_fp != nullptr && local_fp != nullptr) {
+     remote_fingerprint = std::make_unique<SSLFingerprint>(*remote_fp);
+     RTCError error =
+         NegotiateDtlsRole(local_description_type,
+@@ -440,10 +440,17 @@ RTCError JsepTransport::NegotiateAndSetDtlsParameters(
+     if (!error.ok()) {
+       return error;
+     }
+-  } else if (local_fp && (local_description_type == SdpType::kAnswer)) {
++  } else if (local_fp != nullptr) {
+     return RTCError(
+         RTCErrorType::INVALID_PARAMETER,
+-        "Local fingerprint supplied when caller didn't offer DTLS.");
++        local_description_type == SdpType::kOffer
++            ? "Remote description missing DTLS fingerprint."
++            : "Local fingerprint supplied when caller didn't offer DTLS.");
++  } else if (remote_fp != nullptr) {
++    return RTCError(
++        RTCErrorType::INVALID_PARAMETER,
++        "Remote fingerprint supplied when local description has no DTLS "
++        "fingerprint.");
+   } else {
+     // We are not doing DTLS
+     remote_fingerprint =

@@ -1,0 +1,91 @@
+Upstream: webrtc 21c61a76d62b3f1aee87c6cc6da57559456518f9
+Subject: Validate NALU length and SPS dimensions in H.264 RTP depacketizer
+
+diff --git a/modules/rtp_rtcp/source/video_rtp_depacketizer_h264.cc b/modules/rtp_rtcp/source/video_rtp_depacketizer_h264.cc
+index 4e5a005d2e..3226c88db1 100644
+--- a/modules/rtp_rtcp/source/video_rtp_depacketizer_h264.cc
++++ b/modules/rtp_rtcp/source/video_rtp_depacketizer_h264.cc
+@@ -12,6 +12,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <optional>
+ #include <span>
+ #include <utility>
+@@ -145,8 +146,15 @@ std::optional<VideoRtpDepacketizer::ParsedRtpPayload> ProcessStapAOrSingleNalu(
+               // Stap-A Length includes payload data and type header.
+               size_t rewritten_size =
+                   output_buffer.size() - start_offset + H264::kNaluTypeSize;
++              if (rewritten_size > std::numeric_limits<uint16_t>::max()) {
++                RTC_LOG(LS_WARNING)
++                    << "Rewritten SPS NAL unit too large for STAP-A packet: "
++                    << rewritten_size;
++                return std::nullopt;
++              }
+               ByteWriter<uint16_t>::WriteBigEndian(
+-                  &output_buffer[length_field_offset], rewritten_size);
++                  &output_buffer[length_field_offset],
++                  static_cast<uint16_t>(rewritten_size));
+             }
+ 
+             // Append rest of packet.
+@@ -156,9 +164,12 @@ std::optional<VideoRtpDepacketizer::ParsedRtpPayload> ProcessStapAOrSingleNalu(
+             [[fallthrough]];
+           case SpsVuiRewriter::ParseResult::kVuiOk:
+             RTC_DCHECK(sps);
++            RTC_DCHECK(H264::IsValidResolution(sps->width, sps->height));
+             nalu.sps_id = sps->id;
+-            parsed_payload->video_header.width = sps->width;
+-            parsed_payload->video_header.height = sps->height;
++            parsed_payload->video_header.width =
++                static_cast<uint16_t>(sps->width);
++            parsed_payload->video_header.height =
++                static_cast<uint16_t>(sps->height);
+             parsed_payload->video_header.frame_type =
+                 VideoFrameType::kVideoFrameKey;
+             break;
+diff --git a/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc b/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc
+index 518fabcf9a..95cd5f250a 100644
+--- a/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc
++++ b/modules/rtp_rtcp/source/video_rtp_depacketizer_h264_unittest.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "modules/rtp_rtcp/source/video_rtp_depacketizer_h264.h"
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <optional>
+ #include <span>
+@@ -605,5 +606,31 @@ TEST(VideoRtpDepacketizerH264Test, OutOfSpecPpsIdRejected) {
+             std::nullopt);
+ }
+ 
++TEST(VideoRtpDepacketizerH264Test, StapASpsRewriteLengthOverflowRejected) {
++  // Construct a STAP-A packet wrapping an SPS with vui_parameters_present_flag
++  // = 0 and ~44,000 trailing zeros. When SpsVuiRewriter rewrites this SPS,
++  // WriteRbsp inserts 0x03 emulation bytes, expanding the SPS past 65,535
++  // bytes. The depacketizer must reject this packet rather than truncating
++  // rewritten_size to uint16_t in the STAP-A length field.
++  CopyOnWriteBuffer in_buffer;
++  uint8_t kHeader[] = {H264::kStapA};
++  in_buffer.AppendData(kHeader, 1);
++
++  std::vector<uint8_t> sps_nalu(std::begin(kOriginalSps),
++                                std::end(kOriginalSps));
++  sps_nalu.resize(44009, 0x00);
++
++  uint8_t len_buf[2];
++  ByteWriter<uint16_t>::WriteBigEndian(len_buf,
++                                       static_cast<uint16_t>(sps_nalu.size()));
++  in_buffer.AppendData(len_buf, 2);
++  in_buffer.AppendData(sps_nalu.data(), sps_nalu.size());
++
++  VideoRtpDepacketizerH264 depacketizer;
++  std::optional<VideoRtpDepacketizer::ParsedRtpPayload> parsed =
++      depacketizer.Parse(in_buffer);
++  EXPECT_EQ(parsed, std::nullopt);
++}
++
+ }  // namespace
+ }  // namespace webrtc

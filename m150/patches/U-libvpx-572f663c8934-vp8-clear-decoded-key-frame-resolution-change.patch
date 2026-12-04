@@ -1,0 +1,15 @@
+Upstream: libvpx 572f663c893499db9e7f69bb2fec821eae6b1c40
+Subject: vp8: clear decoded_key_frame for resolution change
+
+diff --git a/vp8/vp8_dx_iface.c b/vp8/vp8_dx_iface.c
+index e5c4cc235..5cbedda28 100644
+--- a/vp8/vp8_dx_iface.c
++++ b/vp8/vp8_dx_iface.c
+@@ -441,6 +441,7 @@ static vpx_codec_err_t vp8_decode(vpx_codec_alg_priv_t *ctx,
+         }
+ #endif
+ 
++        pbi->decoded_key_frame = 0;
+         if (vp8_alloc_frame_buffers(pc, pc->Width, pc->Height)) {
+           vpx_internal_error(&pc->error, VPX_CODEC_MEM_ERROR,
+                              "Failed to allocate frame buffers");

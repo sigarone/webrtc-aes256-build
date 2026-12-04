@@ -52,6 +52,63 @@ third_party P4a-opus-dnn-osce-build.patch
 # entry points stay for one release.
 . P15-qaudion-pqc-clearable.patch
 #
+#
+# Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
+# header of each file gives the upstream commit, its subject and any adaptation.
+. U-fc6666263eaf-rtp-packetizer-capacity-checks.patch
+. U-190a7606321b-limit-video-frame-size-packetizing.patch
+. U-d86ac8ab5e04-encodefec-out-of-order-packets.patch
+. U-bf6f744d19a8-packetbuffer-h264-seq-order.patch
+. U-5ecea9055081-packetbuffer-slot-helper.patch
+. U-437408bd428c-h264-encoder-default-strides.patch
+. U-caf9532b632e-h264-resolution-validation.patch
+. U-32e8bb9eed5d-vp8-reject-corrupted-frames.patch
+. U-6395da1ed7da-packetbuffer-unwrapped-seq.patch
+. U-99e9d87feaa1-video-recovery-seq-wrap.patch
+. U-424a6bd0b7f9-rtp-packetizer-early-size-check.patch
+. U-f30a911f6786-zero-init-10bit-buffer-pool.patch
+. U-f7126d621eb4-check-libyuv-return-values.patch
+. U-bd5625b05cac-vp9-restore-bit-depth-check.patch
+. U-3cdeaaaff3ad-enforce-max-decoded-frame-side.patch
+. U-ad255b4e0528-video-frame-sampler-failed-i420.patch
+. U-326fd06bb4d9-keep-srtp-sessions-rtcp-mux.patch
+. U-82df4ce4226d-stopped-transceiver-channel.patch
+. U-7a25e1c85a0a-transceiver-mid-sync.patch
+#
+# More upstream fixes (U-*), same rules.
+. U-c85f47251c1e-h26x-parsers.patch
+. U-e709ce2bda51-h264-sps-parser-validation.patch
+. U-21c61a76d62b-h264-depacketizer-nalu-sps-validation.patch
+. U-52f57b3f15b8-neteq-peakdetection.patch
+. U-799b63246d09-vp9-framebufferpool-max-resolution.patch
+. U-7b923bff80cd-spl-filterma-overflow.patch
+. U-3d7112ceedf0-bitstreamreader-readstring-length.patch
+. U-74d5f02907b5-dcsctp-state-cookie.patch
+. U-e741d2dda61e-dcsctp-duplicate-forward-tsn.patch
+. U-e73976c996d3-stun-response-integrity-password.patch
+. U-689d0150f315-stun-32bit-integrity-goog-ping.patch
+. U-345e296fc700-dtls-fingerprint-mismatch-all-answers.patch
+. U-baa2ec637575-multiopus-stream-count-bound.patch
+. U-364a5d56d65b-ssrc-group-limit.patch
+. U-ca896656edeb-extmap-id-validation.patch
+. U-c6c37c610870-sdp-factory-post.patch
+#
+# Dependency fixes (U-<dep>-*): upstream commits applied inside the dav1d, libvpx and libyuv
+# checkouts at their DEPS pins (verified by m150/ci/sync.sh).
+third_party/dav1d/libdav1d U-dav1d-d7a83f6e0f93-x86-fix-out-of-bounds-read-in-high-bitdepth-sgr-.patch
+third_party/libvpx/source/libvpx U-libvpx-8592391cdb3e-vp8-mt-reset-worker-mbd-corrupted-at-start-of-fr.patch
+third_party/libvpx/source/libvpx U-libvpx-ac888d610ffd-vp8-reject-frames-above-configured-size-limit-ea.patch
+third_party/libvpx/source/libvpx U-libvpx-d2413e2ca110-vp8-clamp-16x16-chroma-mv-instead-of-returning-e.patch
+third_party/libvpx/source/libvpx U-libvpx-572f663c8934-vp8-clear-decoded-key-frame-resolution-change.patch
+third_party/libvpx/source/libvpx U-libvpx-5e680f30801d-vp8-propagate-worker-thread-errors.patch
+third_party/libvpx/source/libvpx U-libvpx-ed2a5b572f0f-vp8-clear-cached-resolution-thread-restart.patch
+third_party/libyuv U-libyuv-ef08f21f6d94-scaleplane-argbaffinerow.patch
+third_party/libyuv U-libyuv-b7389e99be40-fix-integer-overflows-in-converttoi420.patch
+third_party/libyuv U-libyuv-957f295ea946-fix-potential-uv-coalescing-overflow-in-nv12toi4.patch
+third_party/libyuv U-libyuv-45258a40a0c1-fix-int-overflow-in-argbrotate-pointer-math.patch
+third_party/libyuv U-libyuv-666b4ee51445-argbrotate180-check-if-width-4-would-overflow.patch
+third_party/libyuv U-libyuv-50031d294e4e-fix-potential-int-overflows-in-scalefilterreduce.patch
+#
 # Build-tooling author: P10 touches the separate 'build' repo (DEPS
 # 'src/build'), not the webrtc src tree or third_party, so it has no hunk
 # overlap with P1-P8/P4a and its position in this file does not matter.

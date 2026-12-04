@@ -1,0 +1,469 @@
+Upstream: webrtc 74d5f02907b5231a56fdfe9915b6401eb1bf44eb
+Subject: dcsctp: Limit the effect of state cookie tampering
+
+diff --git a/net/dcsctp/socket/capabilities.h b/net/dcsctp/socket/capabilities.h
+index 9b1bff0a90..d667acbe5d 100644
+--- a/net/dcsctp/socket/capabilities.h
++++ b/net/dcsctp/socket/capabilities.h
+@@ -10,7 +10,12 @@
+ #ifndef NET_DCSCTP_SOCKET_CAPABILITIES_H_
+ #define NET_DCSCTP_SOCKET_CAPABILITIES_H_
+ 
++#include <algorithm>
+ #include <cstdint>
++
++#include "net/dcsctp/public/dcsctp_options.h"
++#include "net/dcsctp/public/types.h"
++
+ namespace dcsctp {
+ // Indicates what the association supports, meaning that both parties
+ // support it and that feature can be used.
+@@ -22,10 +27,39 @@ struct Capabilities {
+   // RFC6525 Stream Reconfiguration
+   bool reconfig = false;
+   // https://datatracker.ietf.org/doc/draft-ietf-tsvwg-sctp-zero-checksum/
+-  bool zero_checksum = false;
++  ZeroChecksumAlternateErrorDetectionMethod zero_checksum_method =
++      ZeroChecksumAlternateErrorDetectionMethod::None();
+   // Negotiated maximum incoming and outgoing stream count.
+   uint16_t negotiated_maximum_incoming_streams = 0;
+   uint16_t negotiated_maximum_outgoing_streams = 0;
++
++  bool zero_checksum_enabled() const {
++    return zero_checksum_method !=
++           ZeroChecksumAlternateErrorDetectionMethod::None();
++  }
++
++  Capabilities Negotiate(const DcSctpOptions& options) const {
++    Capabilities negotiated;
++    negotiated.partial_reliability =
++        partial_reliability && options.enable_partial_reliability;
++    negotiated.message_interleaving =
++        message_interleaving && options.enable_message_interleaving;
++    negotiated.reconfig = reconfig;
++    if (zero_checksum_method ==
++        options.zero_checksum_alternate_error_detection_method) {
++      negotiated.zero_checksum_method = zero_checksum_method;
++    } else {
++      negotiated.zero_checksum_method =
++          ZeroChecksumAlternateErrorDetectionMethod::None();
++    }
++    negotiated.negotiated_maximum_incoming_streams =
++        std::min(options.announced_maximum_incoming_streams,
++                 negotiated_maximum_incoming_streams);
++    negotiated.negotiated_maximum_outgoing_streams =
++        std::min(options.announced_maximum_outgoing_streams,
++                 negotiated_maximum_outgoing_streams);
++    return negotiated;
++  }
+ };
+ }  // namespace dcsctp
+ 
+diff --git a/net/dcsctp/socket/dcsctp_socket.cc b/net/dcsctp/socket/dcsctp_socket.cc
+index 28495edb02..fa3d63fd77 100644
+--- a/net/dcsctp/socket/dcsctp_socket.cc
++++ b/net/dcsctp/socket/dcsctp_socket.cc
+@@ -96,46 +96,37 @@ constexpr uint32_t kMaxVerificationTag = std::numeric_limits<uint32_t>::max();
+ constexpr uint32_t kMinInitialTsn = 0;
+ constexpr uint32_t kMaxInitialTsn = std::numeric_limits<uint32_t>::max();
+ 
+-Capabilities ComputeCapabilities(const DcSctpOptions& options,
+-                                 uint16_t peer_nbr_outbound_streams,
++Capabilities GetPeerCapabilities(uint16_t peer_nbr_outbound_streams,
+                                  uint16_t peer_nbr_inbound_streams,
+                                  const Parameters& parameters) {
+   Capabilities capabilities;
+   std::optional<SupportedExtensionsParameter> supported_extensions =
+       parameters.get<SupportedExtensionsParameter>();
+ 
+-  if (options.enable_partial_reliability) {
+-    capabilities.partial_reliability =
+-        parameters.get<ForwardTsnSupportedParameter>().has_value();
+-    if (supported_extensions.has_value()) {
+-      capabilities.partial_reliability |=
+-          supported_extensions->supports(ForwardTsnChunk::kType);
+-    }
++  capabilities.partial_reliability =
++      parameters.get<ForwardTsnSupportedParameter>().has_value();
++  if (supported_extensions.has_value()) {
++    capabilities.partial_reliability |=
++        supported_extensions->supports(ForwardTsnChunk::kType);
+   }
+ 
+-  if (options.enable_message_interleaving && supported_extensions.has_value()) {
++  if (supported_extensions.has_value()) {
+     capabilities.message_interleaving =
+-        supported_extensions->supports(IDataChunk::kType) &&
+-        supported_extensions->supports(IForwardTsnChunk::kType);
++        supported_extensions->supports(IDataChunk::kType);
+   }
+   if (supported_extensions.has_value() &&
+       supported_extensions->supports(ReConfigChunk::kType)) {
+     capabilities.reconfig = true;
+   }
+ 
+-  if (options.zero_checksum_alternate_error_detection_method !=
+-          ZeroChecksumAlternateErrorDetectionMethod::None() &&
+-      parameters.get<ZeroChecksumAcceptableChunkParameter>().has_value() &&
+-      parameters.get<ZeroChecksumAcceptableChunkParameter>()
+-              ->error_detection_method() ==
+-          options.zero_checksum_alternate_error_detection_method) {
+-    capabilities.zero_checksum = true;
++  if (parameters.get<ZeroChecksumAcceptableChunkParameter>().has_value()) {
++    capabilities.zero_checksum_method =
++        parameters.get<ZeroChecksumAcceptableChunkParameter>()
++            ->error_detection_method();
+   }
+ 
+-  capabilities.negotiated_maximum_incoming_streams = std::min(
+-      options.announced_maximum_incoming_streams, peer_nbr_outbound_streams);
+-  capabilities.negotiated_maximum_outgoing_streams = std::min(
+-      options.announced_maximum_outgoing_streams, peer_nbr_inbound_streams);
++  capabilities.negotiated_maximum_incoming_streams = peer_nbr_outbound_streams;
++  capabilities.negotiated_maximum_outgoing_streams = peer_nbr_inbound_streams;
+ 
+   return capabilities;
+ }
+@@ -375,9 +366,11 @@ bool DcSctpSocket::ConnectWithConnectionToken(
+     return false;
+   }
+ 
+-  Capabilities capabilities = ComputeCapabilities(
+-      options_, peer_init->nbr_outbound_streams(),
+-      peer_init->nbr_inbound_streams(), peer_init->parameters());
++  Capabilities capabilities =
++      GetPeerCapabilities(peer_init->nbr_outbound_streams(),
++                          peer_init->nbr_inbound_streams(),
++                          peer_init->parameters())
++          .Negotiate(options_);
+ 
+   CreateTransmissionControlBlock(
+       capabilities, my_init->initiate_tag(), my_init->initial_tsn(),
+@@ -399,7 +392,7 @@ void DcSctpSocket::CreateTransmissionControlBlock(
+     size_t a_rwnd,
+     TieTag tie_tag) {
+   metrics_.uses_message_interleaving = capabilities.message_interleaving;
+-  metrics_.uses_zero_checksum = capabilities.zero_checksum;
++  metrics_.uses_zero_checksum = capabilities.zero_checksum_enabled();
+   metrics_.negotiated_maximum_incoming_streams =
+       capabilities.negotiated_maximum_incoming_streams;
+   metrics_.negotiated_maximum_outgoing_streams =
+@@ -430,7 +423,13 @@ void DcSctpSocket::RestoreFromState(const DcSctpSocketHandoverState& state) {
+       capabilities.message_interleaving =
+           state.capabilities.message_interleaving;
+       capabilities.reconfig = state.capabilities.reconfig;
+-      capabilities.zero_checksum = state.capabilities.zero_checksum;
++      if (state.capabilities.zero_checksum) {
++        capabilities.zero_checksum_method =
++            options_.zero_checksum_alternate_error_detection_method;
++      } else {
++        capabilities.zero_checksum_method =
++            ZeroChecksumAlternateErrorDetectionMethod::None();
++      }
+       capabilities.negotiated_maximum_incoming_streams =
+           state.capabilities.negotiated_maximum_incoming_streams;
+       capabilities.negotiated_maximum_outgoing_streams =
+@@ -1302,18 +1301,20 @@ void DcSctpSocket::HandleInit(const CommonHeader& /* header */,
+              *my_verification_tag, *my_initial_tsn, *chunk->initiate_tag(),
+              *chunk->initial_tsn());
+ 
+-  Capabilities capabilities =
+-      ComputeCapabilities(options_, chunk->nbr_outbound_streams(),
++  Capabilities peer_capabilities =
++      GetPeerCapabilities(chunk->nbr_outbound_streams(),
+                           chunk->nbr_inbound_streams(), chunk->parameters());
++  Capabilities capabilities = peer_capabilities.Negotiate(options_);
+ 
+   SctpPacket::Builder b(chunk->initiate_tag(), options_);
+   Parameters::Builder params_builder =
+       Parameters::Builder().Add(StateCookieParameter(
+           StateCookie(chunk->initiate_tag(), my_verification_tag,
+                       chunk->initial_tsn(), my_initial_tsn, chunk->a_rwnd(),
+-                      tie_tag, capabilities)
++                      tie_tag, peer_capabilities)
+               .Serialize()));
+-  AddCapabilityParameters(options_, capabilities.zero_checksum, params_builder);
++  AddCapabilityParameters(options_, capabilities.zero_checksum_enabled(),
++                          params_builder);
+ 
+   InitAckChunk init_ack(/*initiate_tag=*/my_verification_tag,
+                         options_.max_receiver_window_buffer_size,
+@@ -1323,7 +1324,8 @@ void DcSctpSocket::HandleInit(const CommonHeader& /* header */,
+   b.Add(init_ack);
+   // If the peer has signaled that it supports zero checksum, INIT-ACK can then
+   // have its checksum as zero.
+-  packet_sender_.Send(b, /*write_checksum=*/!capabilities.zero_checksum);
++  packet_sender_.Send(b,
++                      /*write_checksum=*/!capabilities.zero_checksum_enabled());
+ }
+ 
+ void DcSctpSocket::HandleInitAck(
+@@ -1357,8 +1359,9 @@ void DcSctpSocket::HandleInitAck(
+     return;
+   }
+   Capabilities capabilities =
+-      ComputeCapabilities(options_, chunk->nbr_outbound_streams(),
+-                          chunk->nbr_inbound_streams(), chunk->parameters());
++      GetPeerCapabilities(chunk->nbr_outbound_streams(),
++                          chunk->nbr_inbound_streams(), chunk->parameters())
++          .Negotiate(options_);
+   t1_init_->Stop();
+ 
+   metrics_.peer_implementation = DeterminePeerImplementation(cookie->data());
+@@ -1435,7 +1438,8 @@ void DcSctpSocket::HandleCookieEcho(
+     // send queue is already re-configured, and shouldn't be reset.
+     send_queue_.Reset();
+ 
+-    CreateTransmissionControlBlock(cookie->capabilities(), cookie->my_tag(),
++    Capabilities capabilities = cookie->peer_capabilities().Negotiate(options_);
++    CreateTransmissionControlBlock(capabilities, cookie->my_tag(),
+                                    cookie->my_initial_tsn(), cookie->peer_tag(),
+                                    cookie->peer_initial_tsn(), cookie->a_rwnd(),
+                                    MakeTieTag(callbacks_));
+diff --git a/net/dcsctp/socket/state_cookie.cc b/net/dcsctp/socket/state_cookie.cc
+index d5b05b5408..5cf4563f0b 100644
+--- a/net/dcsctp/socket/state_cookie.cc
++++ b/net/dcsctp/socket/state_cookie.cc
+@@ -18,6 +18,7 @@
+ #include "net/dcsctp/common/internal_types.h"
+ #include "net/dcsctp/packet/bounded_byte_reader.h"
+ #include "net/dcsctp/packet/bounded_byte_writer.h"
++#include "net/dcsctp/public/types.h"
+ #include "net/dcsctp/socket/capabilities.h"
+ #include "rtc_base/logging.h"
+ 
+@@ -40,12 +41,13 @@ std::vector<uint8_t> StateCookie::Serialize() {
+   buffer.Store32<24>(a_rwnd_);
+   buffer.Store32<28>(static_cast<uint32_t>(*tie_tag_ >> 32));
+   buffer.Store32<32>(static_cast<uint32_t>(*tie_tag_));
+-  buffer.Store8<36>(capabilities_.partial_reliability);
+-  buffer.Store8<37>(capabilities_.message_interleaving);
+-  buffer.Store8<38>(capabilities_.reconfig);
+-  buffer.Store8<39>(capabilities_.zero_checksum);
+-  buffer.Store16<40>(capabilities_.negotiated_maximum_incoming_streams);
+-  buffer.Store16<42>(capabilities_.negotiated_maximum_outgoing_streams);
++  buffer.Store8<36>(peer_capabilities_.partial_reliability);
++  buffer.Store8<37>(peer_capabilities_.message_interleaving);
++  buffer.Store8<38>(peer_capabilities_.reconfig);
++  buffer.Store8<39>(0);  // padding
++  buffer.Store32<40>(peer_capabilities_.zero_checksum_method.value());
++  buffer.Store16<44>(peer_capabilities_.negotiated_maximum_incoming_streams);
++  buffer.Store16<46>(peer_capabilities_.negotiated_maximum_outgoing_streams);
+   return cookie;
+ }
+ 
+@@ -67,6 +69,11 @@ std::optional<StateCookie> StateCookie::Deserialize(
+ 
+   VerificationTag peer_tag(buffer.Load32<8>());
+   VerificationTag my_tag(buffer.Load32<12>());
++  if (*peer_tag == 0 || *my_tag == 0) {
++    RTC_DLOG(LS_WARNING) << "Invalid state cookie; tag is zero";
++    return std::nullopt;
++  }
++
+   TSN peer_initial_tsn(buffer.Load32<16>());
+   TSN my_initial_tsn(buffer.Load32<20>());
+   uint32_t a_rwnd = buffer.Load32<24>();
+@@ -74,16 +81,17 @@ std::optional<StateCookie> StateCookie::Deserialize(
+   uint32_t tie_tag_lower = buffer.Load32<32>();
+   TieTag tie_tag(static_cast<uint64_t>(tie_tag_upper) << 32 |
+                  static_cast<uint64_t>(tie_tag_lower));
+-  Capabilities capabilities;
+-  capabilities.partial_reliability = buffer.Load8<36>() != 0;
+-  capabilities.message_interleaving = buffer.Load8<37>() != 0;
+-  capabilities.reconfig = buffer.Load8<38>() != 0;
+-  capabilities.zero_checksum = buffer.Load8<39>() != 0;
+-  capabilities.negotiated_maximum_incoming_streams = buffer.Load16<40>();
+-  capabilities.negotiated_maximum_outgoing_streams = buffer.Load16<42>();
++  Capabilities peer_capabilities;
++  peer_capabilities.partial_reliability = buffer.Load8<36>() != 0;
++  peer_capabilities.message_interleaving = buffer.Load8<37>() != 0;
++  peer_capabilities.reconfig = buffer.Load8<38>() != 0;
++  peer_capabilities.zero_checksum_method =
++      ZeroChecksumAlternateErrorDetectionMethod(buffer.Load32<40>());
++  peer_capabilities.negotiated_maximum_incoming_streams = buffer.Load16<44>();
++  peer_capabilities.negotiated_maximum_outgoing_streams = buffer.Load16<46>();
+ 
+   return StateCookie(peer_tag, my_tag, peer_initial_tsn, my_initial_tsn, a_rwnd,
+-                     tie_tag, capabilities);
++                     tie_tag, peer_capabilities);
+ }
+ 
+ }  // namespace dcsctp
+diff --git a/net/dcsctp/socket/state_cookie.h b/net/dcsctp/socket/state_cookie.h
+index 752f05157b..ca4db1c071 100644
+--- a/net/dcsctp/socket/state_cookie.h
++++ b/net/dcsctp/socket/state_cookie.h
+@@ -28,7 +28,7 @@ namespace dcsctp {
+ // Do not trust anything in it; no pointers or anything like that.
+ class StateCookie {
+  public:
+-  static constexpr size_t kCookieSize = 44;
++  static constexpr size_t kCookieSize = 48;
+ 
+   StateCookie(VerificationTag peer_tag,
+               VerificationTag my_tag,
+@@ -36,14 +36,14 @@ class StateCookie {
+               TSN my_initial_tsn,
+               uint32_t a_rwnd,
+               TieTag tie_tag,
+-              Capabilities capabilities)
++              Capabilities peer_capabilities)
+       : peer_tag_(peer_tag),
+         my_tag_(my_tag),
+         peer_initial_tsn_(peer_initial_tsn),
+         my_initial_tsn_(my_initial_tsn),
+         a_rwnd_(a_rwnd),
+         tie_tag_(tie_tag),
+-        capabilities_(capabilities) {}
++        peer_capabilities_(peer_capabilities) {}
+ 
+   // Returns a serialized version of this cookie.
+   std::vector<uint8_t> Serialize();
+@@ -58,7 +58,7 @@ class StateCookie {
+   TSN my_initial_tsn() const { return my_initial_tsn_; }
+   uint32_t a_rwnd() const { return a_rwnd_; }
+   TieTag tie_tag() const { return tie_tag_; }
+-  const Capabilities& capabilities() const { return capabilities_; }
++  const Capabilities& peer_capabilities() const { return peer_capabilities_; }
+ 
+  private:
+   // Also called "Tag_A" in RFC4960.
+@@ -69,7 +69,7 @@ class StateCookie {
+   const TSN my_initial_tsn_;
+   const uint32_t a_rwnd_;
+   const TieTag tie_tag_;
+-  const Capabilities capabilities_;
++  const Capabilities peer_capabilities_;
+ };
+ }  // namespace dcsctp
+ 
+diff --git a/net/dcsctp/socket/state_cookie_test.cc b/net/dcsctp/socket/state_cookie_test.cc
+index 8ab2da6b93..98a776df2b 100644
+--- a/net/dcsctp/socket/state_cookie_test.cc
++++ b/net/dcsctp/socket/state_cookie_test.cc
+@@ -14,6 +14,7 @@
+ 
+ #include "absl/strings/string_view.h"
+ #include "net/dcsctp/common/internal_types.h"
++#include "net/dcsctp/public/types.h"
+ #include "net/dcsctp/socket/capabilities.h"
+ #include "net/dcsctp/testing/testing_macros.h"
+ #include "test/gmock.h"
+@@ -24,12 +25,13 @@ namespace {
+ using ::testing::SizeIs;
+ 
+ TEST(StateCookieTest, SerializeAndDeserialize) {
+-  Capabilities capabilities = {.partial_reliability = true,
+-                               .message_interleaving = false,
+-                               .reconfig = true,
+-                               .zero_checksum = true,
+-                               .negotiated_maximum_incoming_streams = 123,
+-                               .negotiated_maximum_outgoing_streams = 234};
++  Capabilities capabilities = {
++      .partial_reliability = true,
++      .message_interleaving = false,
++      .reconfig = true,
++      .zero_checksum_method = ZeroChecksumAlternateErrorDetectionMethod(1),
++      .negotiated_maximum_incoming_streams = 123,
++      .negotiated_maximum_outgoing_streams = 234};
+   StateCookie cookie(/*peer_tag=*/VerificationTag(123),
+                      /*my_tag=*/VerificationTag(321),
+                      /*peer_initial_tsn=*/TSN(456), /*my_initial_tsn=*/TSN(654),
+@@ -44,14 +46,17 @@ TEST(StateCookieTest, SerializeAndDeserialize) {
+   EXPECT_EQ(deserialized.my_initial_tsn(), TSN(654));
+   EXPECT_EQ(deserialized.a_rwnd(), 789u);
+   EXPECT_EQ(deserialized.tie_tag(), TieTag(101112));
+-  EXPECT_TRUE(deserialized.capabilities().partial_reliability);
+-  EXPECT_FALSE(deserialized.capabilities().message_interleaving);
+-  EXPECT_TRUE(deserialized.capabilities().reconfig);
+-  EXPECT_TRUE(deserialized.capabilities().zero_checksum);
+-  EXPECT_EQ(deserialized.capabilities().negotiated_maximum_incoming_streams,
+-            123);
+-  EXPECT_EQ(deserialized.capabilities().negotiated_maximum_outgoing_streams,
+-            234);
++  EXPECT_TRUE(deserialized.peer_capabilities().partial_reliability);
++  EXPECT_FALSE(deserialized.peer_capabilities().message_interleaving);
++  EXPECT_TRUE(deserialized.peer_capabilities().reconfig);
++  EXPECT_EQ(deserialized.peer_capabilities().zero_checksum_method,
++            ZeroChecksumAlternateErrorDetectionMethod(1));
++  EXPECT_EQ(
++      deserialized.peer_capabilities().negotiated_maximum_incoming_streams,
++      123);
++  EXPECT_EQ(
++      deserialized.peer_capabilities().negotiated_maximum_outgoing_streams,
++      234);
+ }
+ 
+ TEST(StateCookieTest, ValidateMagicValue) {
+diff --git a/net/dcsctp/socket/transmission_control_block.cc b/net/dcsctp/socket/transmission_control_block.cc
+index 8c7adbb8e9..bda99c5074 100644
+--- a/net/dcsctp/socket/transmission_control_block.cc
++++ b/net/dcsctp/socket/transmission_control_block.cc
+@@ -270,8 +270,8 @@ void TransmissionControlBlock::SendBufferedPackets(SctpPacket::Builder& builder,
+     // "When an end point sends a packet containing a COOKIE ECHO chunk, it MUST
+     // include a correct CRC32c checksum in the packet containing the COOKIE
+     // ECHO chunk."
+-    bool write_checksum =
+-        !capabilities_.zero_checksum || cookie_echo_chunk_.has_value();
++    bool write_checksum = !capabilities_.zero_checksum_enabled() ||
++                          cookie_echo_chunk_.has_value();
+     if (!packet_sender_.Send(builder, write_checksum)) {
+       break;
+     }
+@@ -301,7 +301,7 @@ std::string TransmissionControlBlock::ToString() const {
+   if (capabilities_.reconfig) {
+     sb << "Reconfig,";
+   }
+-  if (capabilities_.zero_checksum) {
++  if (capabilities_.zero_checksum_enabled()) {
+     sb << "ZeroChecksum,";
+   }
+   sb << " max_in=" << capabilities_.negotiated_maximum_incoming_streams;
+@@ -324,7 +324,7 @@ void TransmissionControlBlock::AddHandoverState(
+   state.capabilities.partial_reliability = capabilities_.partial_reliability;
+   state.capabilities.message_interleaving = capabilities_.message_interleaving;
+   state.capabilities.reconfig = capabilities_.reconfig;
+-  state.capabilities.zero_checksum = capabilities_.zero_checksum;
++  state.capabilities.zero_checksum = capabilities_.zero_checksum_enabled();
+   state.capabilities.negotiated_maximum_incoming_streams =
+       capabilities_.negotiated_maximum_incoming_streams;
+   state.capabilities.negotiated_maximum_outgoing_streams =
+diff --git a/net/dcsctp/socket/transmission_control_block.h b/net/dcsctp/socket/transmission_control_block.h
+index 3211acdb8b..fa4920c391 100644
+--- a/net/dcsctp/socket/transmission_control_block.h
++++ b/net/dcsctp/socket/transmission_control_block.h
+@@ -81,8 +81,9 @@ class TransmissionControlBlock : public Context {
+     return tx_error_counter_.IsExhausted();
+   }
+   void Send(SctpPacket::Builder& builder) override {
+-    packet_sender_.Send(builder,
+-                        /*write_checksum=*/!capabilities_.zero_checksum);
++    packet_sender_.Send(
++        builder,
++        /*write_checksum=*/!capabilities_.zero_checksum_enabled());
+   }
+ 
+   // Other accessors
+diff --git a/net/dcsctp/socket/transmission_control_block_test.cc b/net/dcsctp/socket/transmission_control_block_test.cc
+index 070c38ed93..68e1f48fd8 100644
+--- a/net/dcsctp/socket/transmission_control_block_test.cc
++++ b/net/dcsctp/socket/transmission_control_block_test.cc
+@@ -17,6 +17,7 @@
+ #include "net/dcsctp/common/internal_types.h"
+ #include "net/dcsctp/public/dcsctp_options.h"
+ #include "net/dcsctp/public/dcsctp_socket.h"
++#include "net/dcsctp/public/types.h"
+ #include "net/dcsctp/socket/capabilities.h"
+ #include "net/dcsctp/socket/mock_dcsctp_socket_callbacks.h"
+ #include "net/dcsctp/socket/packet_sender.h"
+@@ -78,7 +79,8 @@ TEST_F(TransmissionControlBlockTest, LogsAllCapabilitiesInToSring) {
+   capabilities_.negotiated_maximum_outgoing_streams = 2000;
+   capabilities_.message_interleaving = true;
+   capabilities_.partial_reliability = true;
+-  capabilities_.zero_checksum = true;
++  capabilities_.zero_checksum_method =
++      ZeroChecksumAlternateErrorDetectionMethod::LowerLayerDtls();
+   capabilities_.reconfig = true;
+ 
+   TransmissionControlBlock tcb(

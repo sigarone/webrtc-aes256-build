@@ -19,9 +19,9 @@ on:
     inputs:
       webrtc_ref:
         description: "tag on the fork (webrtc_fork_url)"
-        default: "ba469aa2093b-qaudion-m150"
+        default: "a6e44487fb2a-qaudion-m150"
       webrtc_fork_url:
-        description: "fork to sync from (must already carry webrtc_ref at exactly ba469aa2093ba950066258ca0a59a6fbd1295582 - Appendix B of webrtc-plan.md)"
+        description: "fork to sync from (must already carry webrtc_ref at exactly a6e44487fb2a1bf9d6e741fe25cb21d21d478215 - Appendix B of webrtc-plan.md)"
         default: "https://github.com/sigarone/webrtc.git"
       release_suffix:
         description: "appended to the tag, e.g. a256-dplc-1 (the FULL tag - webrtc-ios-m150-<this> - must not already exist)"
@@ -268,6 +268,6 @@ jobs:
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "M150 iOS xcframework (plain), source webrtc-sdk/webrtc@ba469aa2093b, BoringSSL@f91f1447, Opus@55513e81. See BUILDINFO.json and the build-provenance attestation." \
+            --notes "M150 iOS xcframework (plain), source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@55513e81. See BUILDINFO.json and the build-provenance attestation." \
             out/* \
             || echo "::warning::GITHUB_TOKEN could not create release $TAG (HTTP 403 seen 2026-09-29). The artifact is attested and sha256-verified; the maintainer publishes it from this run with a personal token."

@@ -1,0 +1,17 @@
+Upstream: libyuv 666b4ee51445f5c504cc07231edf32562944423b
+Subject: ARGBRotate180: Check if width * 4 would overflow
+
+diff --git a/source/rotate_argb.cc b/source/rotate_argb.cc
+index 9df8d6e..b7d5d27 100644
+--- a/source/rotate_argb.cc
++++ b/source/rotate_argb.cc
+@@ -120,6 +120,9 @@ static int ARGBRotate180(const uint8_t* src_argb,
+       ARGBMirrorRow_C;
+   void (*CopyRow)(const uint8_t* src_argb, uint8_t* dst_argb, int width) =
+       CopyRow_C;
++  if (width > INT_MAX / 4) {
++    return -1;
++  }
+   align_buffer_64(row, width * 4);
+   if (!row)
+     return 1;

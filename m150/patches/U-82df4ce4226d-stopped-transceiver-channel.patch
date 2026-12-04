@@ -1,0 +1,149 @@
+Upstream: webrtc 82df4ce4226de25e1682351d7ba2e9bf9a198790 (branch pick 5f28ddf5ed14d9ec262eb5044d73e045a43a28d0)
+Subject: [M150] Ensure stopped transceivers do not hold a channel
+Adaptation: pc/sdp_offer_answer.cc: upstream clears the channel with the batched network/worker tasks at the end of RemoveStoppedTransceivers(). The fork had a synchronous ClearChannel() at the same spot; it is replaced by the upstream version (same effect: no channel survives the removal).
+
+diff --git a/pc/BUILD.gn b/pc/BUILD.gn
+index 415f830b21..7b0b340f6b 100644
+--- a/pc/BUILD.gn
++++ b/pc/BUILD.gn
+@@ -3675,6 +3675,7 @@ if (rtc_include_tests && !build_with_chromium) {
+       ":pc_test_utils",
+       ":peerconnection_wrapper",
+       ":rtp_transceiver",
++      ":sdp_utils",
+       ":session_description",
+       "../api:create_peerconnection_factory",
+       "../api:jsep",
+@@ -3701,6 +3702,7 @@ if (rtc_include_tests && !build_with_chromium) {
+       "../media:codec",
+       "../media:media_constants",
+       "../media:stream_params",
++      "../p2p:p2p_constants",
+       "../rtc_base:threading",
+       "../system_wrappers:metrics",
+       "../test:create_test_field_trials",
+diff --git a/pc/sdp_offer_answer.cc b/pc/sdp_offer_answer.cc
+index a6b18e0945..688441de99 100644
+--- a/pc/sdp_offer_answer.cc
++++ b/pc/sdp_offer_answer.cc
+@@ -2619,7 +2619,8 @@ void SdpOfferAnswerHandler::ApplyRemoteDescriptionUpdateTransceiverState(
+       // direction.
+       transceiver->set_current_direction(local_direction);
+       // 2.2.8.1.11.[3-6]: Set the transport internal slots.
+-      if (transceiver->mid()) {
++      // A stopped transceiver has no channel and therefore no transport.
++      if (transceiver->mid() && !transceiver->stopped()) {
+         auto it = dtls_transports_by_mid.find(*transceiver->mid());
+         RTC_DCHECK(it != dtls_transports_by_mid.end());
+         transceiver->SetTransport(it->second.transport,
+@@ -4579,7 +4580,8 @@ void SdpOfferAnswerHandler::UpdateTransceiverChannel(
+   TRACE_EVENT0("webrtc", "SdpOfferAnswerHandler::UpdateTransceiverChannel");
+   RTC_DCHECK(IsUnifiedPlan());
+   RTC_DCHECK(transceiver);
+-  if (content.rejected) {
++  // A stopped transceiver must not have a channel.
++  if (content.rejected || transceiver->internal()->stopped()) {
+     if (transceiver->internal()->HasChannel()) {
+       network_teardown_tasks.Add(
+           transceiver->internal()->GetClearChannelNetworkTask());
+@@ -5669,6 +5671,10 @@ void SdpOfferAnswerHandler::RemoveStoppedTransceivers() {
+   }
+   // Traverse a copy of the transceiver list.
+   auto transceiver_list = transceivers()->List();
++  // Batched channel teardown for removed transceivers. The tasks run at the
++  // end of this function while `transceiver_list` still holds references.
++  ScopedOperationsBatcher network_teardown_tasks(context_->network_thread());
++  ScopedOperationsBatcher worker_tasks(context_->worker_thread());
+   for (auto transceiver : transceiver_list) {
+     // 3.2.10.1.1: If transceiver is stopped, associated with an m= section
+     //             and the associated m= section is rejected in
+@@ -5694,13 +5700,19 @@ void SdpOfferAnswerHandler::RemoveStoppedTransceivers() {
+       RTC_LOG(LS_INFO)
+           << "Dropping stopped transceiver that was never associated";
+     }
+-    // Ensure channel teardown before dropping the last reference.
++    // Make sure the channel is cleared before the transceiver is removed.
+     if (transceiver->internal()->HasChannel()) {
+-      RTC_LOG(LS_INFO) << "Clearing channel before removing transceiver";
+-      transceiver->internal()->ClearChannel();
++      network_teardown_tasks.Add(
++          transceiver->internal()->GetClearChannelNetworkTask());
++      worker_tasks.Add(transceiver->internal()->GetDeleteChannelWorkerTask(
++          /*stop_senders=*/false));
+     }
+     transceivers()->Remove(transceiver);
+   }
++  RTCError error = network_teardown_tasks.Run();
++  RTC_DCHECK(error.ok());
++  error = worker_tasks.Run();
++  RTC_DCHECK(error.ok());
+ }
+ 
+ void SdpOfferAnswerHandler::RemoveUnusedChannels(
+diff --git a/pc/sdp_offer_answer_unittest.cc b/pc/sdp_offer_answer_unittest.cc
+index ff06d90659..b9e98e36a8 100644
+--- a/pc/sdp_offer_answer_unittest.cc
++++ b/pc/sdp_offer_answer_unittest.cc
+@@ -48,8 +48,10 @@
+ #include "media/base/codec.h"
+ #include "media/base/media_constants.h"
+ #include "media/base/stream_params.h"
++#include "p2p/base/p2p_constants.h"
+ #include "pc/peer_connection_wrapper.h"
+ #include "pc/rtp_transceiver.h"
++#include "pc/sdp_utils.h"
+ #include "pc/session_description.h"
+ #include "pc/test/fake_audio_capture_module.h"
+ #include "pc/test/integration_test_helpers.h"
+@@ -2304,6 +2306,51 @@ TEST_F(SdpOfferAnswerTest,
+   EXPECT_FALSE(pc1->SetRemoteDescription(std::move(answer3)));
+ }
+ 
++// Verifies that a stopped transceiver does not get a channel.
++TEST_F(SdpOfferAnswerTest, StoppedTransceiverHasNoChannel) {
++  auto caller = CreatePeerConnection();
++  auto callee = CreatePeerConnection();
++
++  caller->AddTransceiver(MediaType::AUDIO);
++  scoped_refptr<RtpTransceiverInterface> stopped_transceiver =
++      caller->AddTransceiver(MediaType::AUDIO);
++  ASSERT_TRUE(stopped_transceiver);
++
++  auto offer = caller->CreateOfferAndSetAsLocal();
++  ASSERT_THAT(offer, NotNull());
++  ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
++  auto answer = callee->CreateAnswerAndSetAsLocal();
++  ASSERT_THAT(answer, NotNull());
++
++  auto pranswer =
++      CloneSessionDescriptionAsType(answer.get(), SdpType::kPrAnswer);
++  ASSERT_THAT(pranswer, NotNull());
++  SessionDescription* pranswer_desc = pranswer->description();
++  ASSERT_THAT(pranswer_desc->contents(), SizeIs(2));
++  ContentInfo& rejected_content = pranswer_desc->contents()[1];
++  rejected_content.rejected = true;
++  const ContentGroup* bundle = pranswer_desc->GetGroupByName(GROUP_TYPE_BUNDLE);
++  ASSERT_THAT(bundle, NotNull());
++  ContentGroup new_bundle = *bundle;
++  new_bundle.RemoveContentName(rejected_content.mid());
++  pranswer_desc->RemoveGroupByName(GROUP_TYPE_BUNDLE);
++  pranswer_desc->AddGroup(new_bundle);
++
++  ASSERT_TRUE(caller->SetRemoteDescription(std::move(pranswer)));
++  EXPECT_TRUE(stopped_transceiver->stopped());
++
++  ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
++  EXPECT_TRUE(stopped_transceiver->stopped());
++
++  bool has_channel = signaling_thread_->BlockingCall([&] {
++    return static_cast<RtpTransceiverProxyWithInternal<RtpTransceiver>*>(
++               stopped_transceiver.get())
++        ->internal()
++        ->HasChannel();
++  });
++  EXPECT_FALSE(has_channel);
++}
++
+ TEST_F(SdpOfferAnswerTest, SubsequentOfferDoesNotAddSctpInit) {
+   auto pc1 = CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
+   auto pc2 = CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");

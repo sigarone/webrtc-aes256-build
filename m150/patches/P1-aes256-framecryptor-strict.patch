@@ -92,20 +92,51 @@ series (P1..P7 in order, plus P4a in the separate third_party checkout)
 applies clean, `git apply --check` then a real apply, against a fresh copy
 of the exact pinned blobs for every file the series touches.
 
+Rebased onto webrtc-sdk/webrtc @ a6e44487fb2a (m150_release, 2026-12-01).
+Where a fork commit since ba469aa2093b touches the same code:
+- #324 (drop frames too short to decrypt): same bound as this patch's
+  decryptFrame() checks (header + IV + trailer + GCM tag, and again after RBSP
+  unescaping), same observer state. The fork's version is kept and this patch's
+  duplicate hunks are dropped; the encryptFrame() guard stays (the fork has none).
+- #297 (verify server-injected payloads): kept unchanged. The Q-Audion gate
+  qaudion::MagicBytesBypassAllowed() stays in front of it: strict builds never
+  take the branch, switchable builds take it only for payloads that pass the
+  fork's check.
+- #302 (KeyProviderOptions.key_size): the option stays so the API is unchanged,
+  but key derivation uses 256 bits at every site whatever key_size says; the
+  default of 128 would otherwise bring back the AES-128 key removed here.
+
+diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
+index bbf4b57..a727e36 100644
+--- a/api/crypto/BUILD.gn
++++ b/api/crypto/BUILD.gn
+@@ -25,6 +25,12 @@ rtc_library("frame_crypto_transformer") {
+ 
+   deps = [
+    "//api:frame_transformer_interface",
++    # Q-Audion (M150 hardening, integrator): P1's decryptFrame() gates the
++    # uncrypted_magic_bytes bypass on qaudion::MagicBytesBypassAllowed()
++    # (rtc_base/qaudion_tuning.h, P8) and #includes that header directly, so
++    # this target needs the dep even though P8 (applied later in the
++    # series) never edits this file itself.
++    "//rtc_base:qaudion_tuning",
+   ]
+ 
+   if (rtc_build_ssl) {
 diff --git a/api/crypto/frame_crypto_transformer.cc b/api/crypto/frame_crypto_transformer.cc
-index 1b4b4de..bc1038a 100644
+index 62af06a..232b8d4 100644
 --- a/api/crypto/frame_crypto_transformer.cc
 +++ b/api/crypto/frame_crypto_transformer.cc
-@@ -41,6 +41,7 @@
+@@ -42,6 +42,7 @@
  #include "rtc_base/byte_buffer.h"
  #include "rtc_base/crypto_random.h"
  #include "rtc_base/logging.h"
 +#include "rtc_base/qaudion_tuning.h"
  #include "rtc_base/time_utils.h"
-
+ 
  enum class EncryptOrDecrypt { kEncrypt = 0, kDecrypt };
-@@ -69,8 +70,6 @@ webrtc::H264PacketizationMode get_h264_packetization_mode(
-
+@@ -75,8 +76,6 @@ webrtc::H264PacketizationMode get_h264_packetization_mode(
+ 
  const EVP_AEAD* GetAesGcmAlgorithmFromKeySize(size_t key_size_bytes) {
    switch (key_size_bytes) {
 -    case 16:
@@ -113,8 +144,8 @@ index 1b4b4de..bc1038a 100644
      case 32:
        return EVP_aead_aes_256_gcm();
      default:
-@@ -80,8 +79,6 @@ const EVP_AEAD* GetAesGcmAlgorithmFromKeySize(size_t key_size_bytes) {
-
+@@ -86,8 +85,6 @@ const EVP_AEAD* GetAesGcmAlgorithmFromKeySize(size_t key_size_bytes) {
+ 
  const EVP_CIPHER* GetAesCbcAlgorithmFromKeySize(size_t key_size_bytes) {
    switch (key_size_bytes) {
 -    case 16:
@@ -122,8 +153,8 @@ index 1b4b4de..bc1038a 100644
      case 32:
        return EVP_aes_256_cbc();
      default:
-@@ -505,6 +502,14 @@ void FrameCryptorTransformer::encryptFrame(
-
+@@ -563,6 +560,14 @@ void FrameCryptorTransformer::encryptFrame(
+ 
    auto key_set = key_handler->GetKeySet(key_index_);
    uint8_t unencrypted_bytes = get_unencrypted_bytes(frame.get(), type_);
 +  // Q-Audion: never index past the frame or underflow the payload size.
@@ -134,12 +165,12 @@ index 1b4b4de..bc1038a 100644
 +    }
 +    return;
 +  }
-
+ 
    webrtc::Buffer frame_header =
        webrtc::Buffer::CreateUninitializedWithSize(unencrypted_bytes);
-@@ -611,7 +616,19 @@ void FrameCryptorTransformer::decryptFrame(
+@@ -698,7 +703,19 @@ void FrameCryptorTransformer::decryptFrame(
    }
-
+ 
    auto uncrypted_magic_bytes = key_provider_->options().uncrypted_magic_bytes;
 -  if (uncrypted_magic_bytes.size() > 0 &&
 +  // Q-Audion (finding #13): as written, this trailer check let ANY sender on
@@ -158,86 +189,47 @@ index 1b4b4de..bc1038a 100644
        data_in.size() >= uncrypted_magic_bytes.size()) {
      auto tmp = data_in.subspan(data_in.size() - (uncrypted_magic_bytes.size()),
                                 uncrypted_magic_bytes.size());
-@@ -636,6 +653,23 @@ void FrameCryptorTransformer::decryptFrame(
-
-   uint8_t unencrypted_bytes = get_unencrypted_bytes(frame.get(), type_);
-
-+  // Q-Audion: every length below comes from the received frame. Refuse a
-+  // frame too short for header + GCM tag + IV + 2-byte trailer BEFORE any
-+  // indexing: upstream read data_in[size - 2] and data_in[i < header] out of
-+  // bounds and underflowed size_t (multi-GB allocation -> abort) on tiny or
-+  // truncated frames - a remote crash for any peer or for the SFU.
-+  constexpr size_t kGcmTagBytes = 16;
-+  if (data_in.size() < static_cast<size_t>(unencrypted_bytes) + getIvSize() +
-+                           2 + kGcmTagBytes) {
-+    RTC_LOG(LS_WARNING) << "FrameCryptorTransformer::decryptFrame() frame too "
-+                           "short";
-+    if (last_dec_error_ != FrameCryptionState::kDecryptionFailed) {
-+      last_dec_error_ = FrameCryptionState::kDecryptionFailed;
-+      onFrameCryptionStateChanged(last_dec_error_);
-+    }
-+    return;
-+  }
-+
-   webrtc::Buffer frame_header =
-       webrtc::Buffer::CreateUninitializedWithSize(unencrypted_bytes);
-   for (size_t i = 0; i < unencrypted_bytes; i++) {
-@@ -707,6 +741,16 @@ void FrameCryptorTransformer::decryptFrame(
- #endif // RTC_ENABLE_H265
-   }
-
-+  // Q-Audion: RBSP unescaping shrinks the buffer; re-check before subtracting.
-+  if (encrypted_buffer.size() <
-+      static_cast<size_t>(ivLength) + 2 + kGcmTagBytes) {
-+    if (last_dec_error_ != FrameCryptionState::kDecryptionFailed) {
-+      last_dec_error_ = FrameCryptionState::kDecryptionFailed;
-+      onFrameCryptionStateChanged(last_dec_error_);
-+    }
-+    return;
-+  }
-+
-   webrtc::Buffer encrypted_payload =
-       webrtc::Buffer::CreateUninitializedWithSize(encrypted_buffer.size() - ivLength - 2);
-   for (size_t i = 0; i < encrypted_payload.size(); i++) {
-@@ -735,8 +779,15 @@ void FrameCryptorTransformer::decryptFrame(
+@@ -857,9 +874,15 @@ void FrameCryptorTransformer::decryptFrame(
                           << key_provider_->options().ratchet_window_size;
-
+ 
          auto new_material = key_handler->RatchetKeyMaterial(currentKeyMaterial);
 +        // Q-Audion (strict): derive the SAME 256-bit key the sender installs
 +        // via RatchetKey() -> SetKeyFromMaterial(). Upstream hardcoded 128
 +        // here (an AES-128 key; with the case-16 AEAD removed it would never
 +        // decrypt). A failed derivation must not be dereferenced.
          ratcheted_key_set = key_handler->DeriveKeys(
--            new_material, key_provider_->options().ratchet_salt, 128);
+-            new_material, key_provider_->options().ratchet_salt,
+-            key_provider_->options().frame_key_bits());
 +            new_material, key_provider_->options().ratchet_salt, 256);
 +        if (new_material.empty() || !ratcheted_key_set) {
 +          break;
 +        }
-
+ 
          if (AesEncryptDecrypt(EncryptOrDecrypt::kDecrypt, algorithm_,
                                ratcheted_key_set->encryption_key, iv,
-@@ -929,8 +980,15 @@ RTCErrorOr<std::vector<uint8_t>> DataPacketCryptor::Decrypt(
+@@ -1052,9 +1075,15 @@ RTCErrorOr<std::vector<uint8_t>> DataPacketCryptor::Decrypt(
                           << key_provider_->options().ratchet_window_size;
-
+ 
          auto new_material = key_handler->RatchetKeyMaterial(currentKeyMaterial);
 +        // Q-Audion (strict): derive the SAME 256-bit key the sender installs
 +        // via RatchetKey() -> SetKeyFromMaterial(). Upstream hardcoded 128
 +        // here (an AES-128 key; with the case-16 AEAD removed it would never
 +        // decrypt). A failed derivation must not be dereferenced.
          ratcheted_key_set = key_handler->DeriveKeys(
--            new_material, key_provider_->options().ratchet_salt, 128);
+-            new_material, key_provider_->options().ratchet_salt,
+-            key_provider_->options().frame_key_bits());
 +            new_material, key_provider_->options().ratchet_salt, 256);
 +        if (new_material.empty() || !ratcheted_key_set) {
 +          break;
 +        }
-
+ 
          if (AesEncryptDecrypt(EncryptOrDecrypt::kDecrypt, algorithm_,
                                ratcheted_key_set->encryption_key, iv,
 diff --git a/api/crypto/frame_crypto_transformer.h b/api/crypto/frame_crypto_transformer.h
-index 6d01653..90fe57a 100644
+index 13fd8e4..f88d995 100644
 --- a/api/crypto/frame_crypto_transformer.h
 +++ b/api/crypto/frame_crypto_transformer.h
-@@ -203,8 +203,18 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
+@@ -216,9 +216,18 @@ class ParticipantKeyHandler : public webrtc::RefCountInterface {
      if (key_index >= 0) {
        current_key_index_ = key_index % crypto_key_ring_.size();
      }
@@ -252,25 +244,9 @@ index 6d01653..90fe57a 100644
 +      return;
 +    }
      crypto_key_ring_[current_key_index_] =
--        DeriveKeys(password, key_provider_->options().ratchet_salt, 128);
+-        DeriveKeys(password, key_provider_->options().ratchet_salt,
+-                   key_provider_->options().frame_key_bits());
 +        DeriveKeys(password, key_provider_->options().ratchet_salt, 256);
    }
-
+ 
    bool DecryptionFailure() {
-diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
-index e116a99..9454556 100644
---- a/api/crypto/BUILD.gn
-+++ b/api/crypto/BUILD.gn
-@@ -25,6 +25,12 @@ rtc_library("frame_crypto_transformer") {
- 
-   deps = [
-    "//api:frame_transformer_interface",
-+    # Q-Audion (M150 hardening, integrator): P1's decryptFrame() gates the
-+    # uncrypted_magic_bytes bypass on qaudion::MagicBytesBypassAllowed()
-+    # (rtc_base/qaudion_tuning.h, P8) and #includes that header directly, so
-+    # this target needs the dep even though P8 (applied later in the
-+    # series) never edits this file itself.
-+    "//rtc_base:qaudion_tuning",
-   ]
- 
-   if (rtc_build_ssl) {

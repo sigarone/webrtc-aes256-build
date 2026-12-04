@@ -1,0 +1,44 @@
+Upstream: webrtc 364a5d56d65b13c87569bcc068a23a618afdfdbc
+Subject: Limit SSRCs in ssrc-group to 32
+
+diff --git a/api/webrtc_sdp.cc b/api/webrtc_sdp.cc
+index 5647314ccb..4820ed6327 100644
+--- a/api/webrtc_sdp.cc
++++ b/api/webrtc_sdp.cc
+@@ -131,6 +131,10 @@ const char kAttributeInactive[] = "inactive";
+ const char kAttributeSctpPort[] = "sctp-port";
+ const char kAttributeMaxMessageSize[] = "max-message-size";
+ const int kDefaultSctpMaxMessageSize = 65536;
++// 32 is a safe upper bound. Standard groups (FID, FEC-FR, SIM) use <= 3 SSRCs.
++// This allows a buffer for custom semantics while preventing resource
++// exhaustion.
++constexpr size_t kMaxSsrcsPerGroup = 32;
+ 
+ // draft-hancke-tsvwg-snap
+ const char kAttributeSctpSnap[] = "sctp-init";
+@@ -2188,6 +2192,10 @@ bool ParseSsrcGroupAttribute(absl::string_view line,
+   if (fields.size() < expected_min_fields) {
+     return ParseFailedExpectMinFieldNum(line, expected_min_fields, error);
+   }
++  // fields[0] is semantics, remaining fields are SSRCs.
++  if (fields.size() - 1 > kMaxSsrcsPerGroup) {
++    return ParseFailed(line, "Too many SSRCs in ssrc-group", error);
++  }
+   std::string semantics;
+   if (!GetValue(fields[0], kAttributeSsrcGroup, &semantics, error)) {
+     return false;
+diff --git a/api/webrtc_sdp_unittest.cc b/api/webrtc_sdp_unittest.cc
+index 2763ef0107..4b2c3cd46f 100644
+--- a/api/webrtc_sdp_unittest.cc
++++ b/api/webrtc_sdp_unittest.cc
+@@ -3221,6 +3221,10 @@ TEST_F(WebRtcSdpTest, DeserializeSdpWithInvalidAttributeValue) {
+   // ssrc
+   ExpectParseFailure("a=ssrc:1", "a=ssrc:badvalue");
+   ExpectParseFailure("a=ssrc-group:FEC 2 3", "a=ssrc-group:FEC badvalue 3");
++  ExpectParseFailure(
++      "a=ssrc-group:FEC 2 3",
++      "a=ssrc-group:FEC 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 "
++      "22 23 24 25 26 27 28 29 30 31 32 33 34 35");
+   // rtpmap
+   ExpectParseFailure("a=rtpmap:111 ", "a=rtpmap:badvalue ");
+   ExpectParseFailure("opus/48000/2", "opus/badvalue/2");

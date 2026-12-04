@@ -28,35 +28,13 @@ simply coexist, and observers already dedupe on their own (e.g.
 CallController's WIRE_SPEC keyframe-request path rate-limits to 1/s
 independent of this).
 
-diff --git a/api/crypto/frame_crypto_transformer.h b/api/crypto/frame_crypto_transformer.h
-index 6d01653..a1e5c40 100644
---- a/api/crypto/frame_crypto_transformer.h
-+++ b/api/crypto/frame_crypto_transformer.h
-@@ -17,6 +17,7 @@
- #ifndef WEBRTC_FRAME_CRYPTOR_TRANSFORMER_H_
- #define WEBRTC_FRAME_CRYPTOR_TRANSFORMER_H_
- 
-+#include <atomic>
- #include <unordered_map>
- 
- #include "api/frame_transformer_interface.h"
-@@ -490,6 +491,11 @@
-   webrtc::scoped_refptr<FrameCryptorTransformerObserver> observer_;
-   FrameCryptionState last_enc_error_ = FrameCryptionState::kNew;
-   FrameCryptionState last_dec_error_ = FrameCryptionState::kNew;
-+  // W-NATIVEPLI (2026-08-25): last time an UNCONDITIONAL decrypt-failure
-+  // notification fired (see decryptFrame()'s doc in the .cc). Deliberately
-+  // separate from last_dec_error_ above, which the pre-existing
-+  // failure_tolerance-gated path still owns unchanged.
-+  std::atomic<int64_t> last_decrypt_fail_notify_ms_{0};
- };
- 
- class RTC_EXPORT EncryptedPacket : public webrtc::RefCountInterface {
+Rebased onto webrtc-sdk/webrtc @ a6e44487fb2a: only the #include context moved.
+
 diff --git a/api/crypto/frame_crypto_transformer.cc b/api/crypto/frame_crypto_transformer.cc
-index 1111111..2222222 100644
+index 232b8d4..9934172 100644
 --- a/api/crypto/frame_crypto_transformer.cc
 +++ b/api/crypto/frame_crypto_transformer.cc
-@@ -767,6 +767,18 @@
+@@ -919,6 +919,18 @@ void FrameCryptorTransformer::decryptFrame(
    }
  
    if (!decryption_success) {
@@ -75,3 +53,27 @@ index 1111111..2222222 100644
      if (key_handler->DecryptionFailure()) {
        if (last_dec_error_ != FrameCryptionState::kDecryptionFailed) {
          last_dec_error_ = FrameCryptionState::kDecryptionFailed;
+diff --git a/api/crypto/frame_crypto_transformer.h b/api/crypto/frame_crypto_transformer.h
+index f88d995..2d0edbf 100644
+--- a/api/crypto/frame_crypto_transformer.h
++++ b/api/crypto/frame_crypto_transformer.h
+@@ -17,6 +17,7 @@
+ #ifndef WEBRTC_FRAME_CRYPTOR_TRANSFORMER_H_
+ #define WEBRTC_FRAME_CRYPTOR_TRANSFORMER_H_
+ 
++#include <atomic>
+ #include <optional>
+ #include <span>
+ #include <unordered_map>
+@@ -524,6 +525,11 @@ class RTC_EXPORT FrameCryptorTransformer
+   webrtc::scoped_refptr<FrameCryptorTransformerObserver> observer_;
+   FrameCryptionState last_enc_error_ = FrameCryptionState::kNew;
+   FrameCryptionState last_dec_error_ = FrameCryptionState::kNew;
++  // W-NATIVEPLI (2026-08-25): last time an UNCONDITIONAL decrypt-failure
++  // notification fired (see decryptFrame()'s doc in the .cc). Deliberately
++  // separate from last_dec_error_ above, which the pre-existing
++  // failure_tolerance-gated path still owns unchanged.
++  std::atomic<int64_t> last_decrypt_fail_notify_ms_{0};
+ };
+ 
+ class RTC_EXPORT EncryptedPacket : public webrtc::RefCountInterface {

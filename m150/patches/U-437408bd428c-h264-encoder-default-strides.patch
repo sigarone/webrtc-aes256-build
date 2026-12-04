@@ -1,0 +1,18 @@
+Upstream: webrtc 437408bd428c915b11f44df4f35cf1834acd61c9
+Subject: Use default strides in allocated buffer in h264 encoder wrapper
+
+diff --git a/modules/video_coding/codecs/h264/h264_encoder_impl.cc b/modules/video_coding/codecs/h264/h264_encoder_impl.cc
+index b682013e62..c7e37370bf 100644
+--- a/modules/video_coding/codecs/h264/h264_encoder_impl.cc
++++ b/modules/video_coding/codecs/h264/h264_encoder_impl.cc
+@@ -301,9 +301,7 @@ int32_t H264EncoderImpl::InitEncode(const VideoCodec* inst,
+     // Create downscaled image buffers.
+     if (i > 0) {
+       downscaled_buffers_[i - 1] = I420Buffer::Create(
+-          configurations_[i].width, configurations_[i].height,
+-          configurations_[i].width, configurations_[i].width / 2,
+-          configurations_[i].width / 2);
++          configurations_[i].width, configurations_[i].height);
+     }
+ 
+     // Codec_settings uses kbits/second; encoder uses bits/second.

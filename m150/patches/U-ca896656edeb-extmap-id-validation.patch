@@ -1,0 +1,53 @@
+Upstream: webrtc ca896656edeb2eb663868b5b14efd6eba9372199
+Subject: Validate RTP header extension IDs in ParseExtmap
+
+diff --git a/api/webrtc_sdp.cc b/api/webrtc_sdp.cc
+index 4820ed6327..95c0d410d8 100644
+--- a/api/webrtc_sdp.cc
++++ b/api/webrtc_sdp.cc
+@@ -784,6 +784,9 @@ bool ParseExtmap(absl::string_view line,
+   if (!GetValueFromString(line, sub_fields[0], &value, error)) {
+     return false;
+   }
++  if (!RtpHeaderExtensionId(value).Valid()) {
++    return ParseFailed(line, "Extension ID is not in valid range.", error);
++  }
+ 
+   bool encrypted = false;
+   if (uri == RtpExtension::kEncryptHeaderExtensionsUri) {
+diff --git a/api/webrtc_sdp_unittest.cc b/api/webrtc_sdp_unittest.cc
+index 4b2c3cd46f..d624389d50 100644
+--- a/api/webrtc_sdp_unittest.cc
++++ b/api/webrtc_sdp_unittest.cc
+@@ -5273,5 +5273,31 @@ TEST_F(WebRtcSdpTest, SframeAttributeRoundTrip) {
+                   ->sframe_enabled());
+ }
+ 
++TEST_F(WebRtcSdpTest, DeserializeSdpWithZeroExtmapId) {
++  std::string sdp = kSdpString;
++  std::string invalid_extmap =
++      "a=extmap:0 http://example.com/082005/ext.htm#ttime\r\n";
++  InjectAfter("a=mid:audio_content_name\r\n", invalid_extmap, &sdp);
++  SdpParseError error;
++  std::unique_ptr<SessionDescriptionInterface> output =
++      SdpDeserialize(sdp, &error);
++
++  ASSERT_THAT(output, IsNull());
++  EXPECT_EQ(error.line, "a=extmap:0 http://example.com/082005/ext.htm#ttime");
++}
++
++TEST_F(WebRtcSdpTest, DeserializeSdpWithTooLargeExtmapId) {
++  std::string sdp = kSdpString;
++  std::string invalid_extmap =
++      "a=extmap:256 http://example.com/082005/ext.htm#ttime\r\n";
++  InjectAfter("a=mid:audio_content_name\r\n", invalid_extmap, &sdp);
++  SdpParseError error;
++  std::unique_ptr<SessionDescriptionInterface> output =
++      SdpDeserialize(sdp, &error);
++
++  ASSERT_THAT(output, IsNull());
++  EXPECT_EQ(error.line, "a=extmap:256 http://example.com/082005/ext.htm#ttime");
++}
++
+ }  // namespace
+ }  // namespace webrtc

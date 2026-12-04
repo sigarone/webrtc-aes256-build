@@ -1,0 +1,168 @@
+Upstream: webrtc 7a25e1c85a0af15cae8a2d55bf02e5610bf1af53 (branch pick e1991d7f7bd00eaa701dcdd8d6786b746c623c30)
+Subject: [M152] Keep transceiver MID in sync with its channel
+
+diff --git a/pc/peer_connection.cc b/pc/peer_connection.cc
+index a259eb0a0f..ad580a2ff7 100644
+--- a/pc/peer_connection.cc
++++ b/pc/peer_connection.cc
+@@ -3012,7 +3012,10 @@ bool PeerConnection::OnTransportChanged(
+     for (const auto& transceiver :
+          rtp_manager()->transceivers()->UnsafeList()) {
+       auto internal = transceiver->internal();
+-      if (internal->mid() == mid) {
++      // Match on the MID that the channel was created for rather than on the
++      // transceiver's current MID. The channel is bound to the transport of
++      // that MID and must be notified when that transport changes.
++      if (internal->channel_mid() == mid) {
+         ret = internal->SetRtpTransport(rtp_transport);
+       }
+     }
+diff --git a/pc/rtp_transceiver.cc b/pc/rtp_transceiver.cc
+index a7efbc419e..9129287c34 100644
+--- a/pc/rtp_transceiver.cc
++++ b/pc/rtp_transceiver.cc
+@@ -1532,6 +1532,11 @@ absl::string_view RtpTransceiver::channel_transport_name() const {
+   return channel_->transport_name();
+ }
+ 
++absl::string_view RtpTransceiver::channel_mid() const {
++  RTC_DCHECK_RUN_ON(context()->network_thread());
++  return channel_ ? absl::string_view(channel_->mid()) : absl::string_view();
++}
++
+ MediaSendChannelInterface* RtpTransceiver::media_send_channel() {
+   RTC_DCHECK_RUN_ON(thread_);
+   return channel_ ? channel_->media_send_channel() : nullptr;
+diff --git a/pc/rtp_transceiver.h b/pc/rtp_transceiver.h
+index f6c090bc6c..b7a1552955 100644
+--- a/pc/rtp_transceiver.h
++++ b/pc/rtp_transceiver.h
+@@ -424,6 +424,10 @@ class RtpTransceiver : public RtpTransceiverInterface {
+   const std::vector<StreamParams>& channel_local_streams() const;
+   const std::vector<StreamParams>& channel_remote_streams() const;
+   absl::string_view channel_transport_name() const;
++  // Returns the MID that the channel was created for, or an empty string if
++  // there is no channel. The channel stays bound to the transport of this MID
++  // for its lifetime. Must be called on the network thread.
++  absl::string_view channel_mid() const;
+ 
+   // Accessors for media channels. These return null if there is no channel.
+   MediaSendChannelInterface* media_send_channel();
+diff --git a/pc/sdp_offer_answer.cc b/pc/sdp_offer_answer.cc
+index 688441de99..d091a6ef54 100644
+--- a/pc/sdp_offer_answer.cc
++++ b/pc/sdp_offer_answer.cc
+@@ -4467,7 +4467,10 @@ SdpOfferAnswerHandler::AssociateTransceiver(
+     // mapping between transceivers and m= section indices established when
+     // creating the offer.
+     if (!transceiver) {
+-      transceiver = transceivers()->FindByMLineIndex(mline_index);
++      // Only consider transceivers that are not yet associated. The channel of
++      // an associated transceiver stays bound to the MID it was created for
++      // (and to the transport of that MID), so the MID must not change.
++      transceiver = transceivers()->FindUnassociatedByMLineIndex(mline_index);
+     }
+     if (!transceiver) {
+       // This may happen normally when media sections are rejected.
+diff --git a/pc/sdp_offer_answer_unittest.cc b/pc/sdp_offer_answer_unittest.cc
+index b9e98e36a8..f52287fdd5 100644
+--- a/pc/sdp_offer_answer_unittest.cc
++++ b/pc/sdp_offer_answer_unittest.cc
+@@ -2351,6 +2351,62 @@ TEST_F(SdpOfferAnswerTest, StoppedTransceiverHasNoChannel) {
+   EXPECT_FALSE(has_channel);
+ }
+ 
++// Verifies that a munged local re-offer can not change the MID of a
++// transceiver that is already associated with an m= section.
++TEST_F(SdpOfferAnswerTest, RejectsMidChangeOfAssociatedTransceiver) {
++  auto caller = CreatePeerConnection();
++  auto callee = CreatePeerConnection();
++
++  // Negotiate without BUNDLE so that each m= section gets its own transport.
++  auto negotiate = [&] {
++    auto offer = caller->CreateOffer();
++    ASSERT_THAT(offer, NotNull());
++    offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
++    ASSERT_TRUE(caller->SetLocalDescription(offer->Clone()));
++    ASSERT_TRUE(callee->SetRemoteDescription(std::move(offer)));
++    auto answer = callee->CreateAnswerAndSetAsLocal();
++    ASSERT_THAT(answer, NotNull());
++    ASSERT_TRUE(caller->SetRemoteDescription(std::move(answer)));
++  };
++
++  auto set_mid = [](SessionDescriptionInterface* sdesc, size_t index,
++                    absl::string_view mid) {
++    SessionDescription* desc = sdesc->description();
++    desc->contents()[index].set_mid(mid);
++    desc->transport_infos()[index].content_name = std::string(mid);
++  };
++
++  caller->AddTransceiver(MediaType::AUDIO);
++  scoped_refptr<RtpTransceiverInterface> stopped_transceiver =
++      caller->AddTransceiver(MediaType::AUDIO);
++  ASSERT_NO_FATAL_FAILURE(negotiate());
++
++  // Reject the second m= section in both the local and remote descriptions.
++  ASSERT_TRUE(stopped_transceiver->StopStandard().ok());
++  ASSERT_NO_FATAL_FAILURE(negotiate());
++  ASSERT_THAT(caller->pc()->GetTransceivers(), SizeIs(1));
++
++  // A new transceiver recycles the rejected m= section and gets associated
++  // with it (and gets a channel) by a local offer.
++  scoped_refptr<RtpTransceiverInterface> recycled_transceiver =
++      caller->AddTransceiver(MediaType::AUDIO);
++  auto offer = caller->CreateOffer();
++  ASSERT_THAT(offer, NotNull());
++  ASSERT_THAT(offer->description()->contents(), SizeIs(2));
++  offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
++  ASSERT_TRUE(caller->SetLocalDescription(std::move(offer)));
++  const std::optional<std::string> recycled_mid = recycled_transceiver->mid();
++  ASSERT_TRUE(recycled_mid.has_value());
++
++  // Munged re-offer that changes the MID of the recycled m= section.
++  auto renamed_offer = caller->CreateOffer();
++  ASSERT_THAT(renamed_offer, NotNull());
++  renamed_offer->description()->RemoveGroupByName(GROUP_TYPE_BUNDLE);
++  set_mid(renamed_offer.get(), 1, "renamed");
++  EXPECT_FALSE(caller->SetLocalDescription(std::move(renamed_offer)));
++  EXPECT_EQ(recycled_transceiver->mid(), recycled_mid);
++}
++
+ TEST_F(SdpOfferAnswerTest, SubsequentOfferDoesNotAddSctpInit) {
+   auto pc1 = CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
+   auto pc2 = CreatePeerConnection("WebRTC-Sctp-Snap/Enabled/");
+diff --git a/pc/transceiver_list.cc b/pc/transceiver_list.cc
+index 5234038681..0621c1dec9 100644
+--- a/pc/transceiver_list.cc
++++ b/pc/transceiver_list.cc
+@@ -85,11 +85,12 @@ RtpTransceiverProxyRefPtr TransceiverList::FindByMid(
+   return nullptr;
+ }
+ 
+-RtpTransceiverProxyRefPtr TransceiverList::FindByMLineIndex(
++RtpTransceiverProxyRefPtr TransceiverList::FindUnassociatedByMLineIndex(
+     size_t mline_index) const {
+   RTC_DCHECK_RUN_ON(&sequence_checker_);
+   for (auto transceiver : transceivers_) {
+-    if (transceiver->internal()->mline_index() == mline_index) {
++    RtpTransceiver* internal = transceiver->internal();
++    if (!internal->mid() && internal->mline_index() == mline_index) {
+       return transceiver;
+     }
+   }
+diff --git a/pc/transceiver_list.h b/pc/transceiver_list.h
+index 5136449a92..a30ed99b3b 100644
+--- a/pc/transceiver_list.h
++++ b/pc/transceiver_list.h
+@@ -127,7 +127,10 @@ class TransceiverList {
+   RtpTransceiverProxyRefPtr FindBySender(
+       scoped_refptr<RtpSenderInterface> sender) const;
+   RtpTransceiverProxyRefPtr FindByMid(absl::string_view mid) const;
+-  RtpTransceiverProxyRefPtr FindByMLineIndex(size_t mline_index) const;
++  // Returns the transceiver that is not yet associated with an m= section
++  // (i.e. has no MID) and has been assigned `mline_index` by CreateOffer.
++  RtpTransceiverProxyRefPtr FindUnassociatedByMLineIndex(
++      size_t mline_index) const;
+ 
+   // Find or create the stable state for a transceiver.
+   TransceiverStableState* StableState(RtpTransceiverProxyRefPtr transceiver) {
