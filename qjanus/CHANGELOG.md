@@ -4,6 +4,19 @@ Every release is published by the `qjanus` workflow (`release_tag=qjanus-<versio
 heading is `## <version>` becomes the text of the GitHub release (the workflow refuses a release without one).
 The Janus base is always the pinned upstream v1.4.5 (`build/pins.env`); `-qN` counts the qjanus builds of it.
 
+## 1.4.5-q2
+
+No transport-wide congestion feedback on audio-only PeerConnections, as in 1.4.2 (new patch 0009, reverts upstream #3674).
+
+- With that feedback the sender probes the bandwidth with padding-only audio packets; they reach the other members as empty
+  frames, which the end-to-end frame transform has to drop. Calls with video are unchanged.
+
+Upgrade (per node; the DTLS key and fingerprint, the token secret, the admin key and the ICE interface stay):
+
+```
+./install.sh --install-deps
+```
+
 ## 1.4.5-q1
 
 Base updated to Janus v1.4.5 (bounds checks in the RTP header, RTP extension and AV1 dependency descriptor parsers, VideoRoom
