@@ -10,6 +10,8 @@ No transport-wide congestion feedback on audio-only PeerConnections, as in 1.4.2
 
 - With that feedback the sender probes the bandwidth with padding-only audio packets; they reach the other members as empty
   frames, which the end-to-end frame transform has to drop. Calls with video are unchanged.
+- The packets received while there is no inbound video are no longer kept for a later report: before (1.4.2 too) the list grew
+  for the whole audio-only call and was sent in one burst when somebody turned the camera on.
 
 Upgrade (per node; the DTLS key and fingerprint, the token secret, the admin key and the ICE interface stay):
 
