@@ -137,7 +137,7 @@ printf '%s\n' $BINARIES
 # ---------------------------------------------------------------------------
 echo "::group::G1: no key material (raw byte scan, positive control mandatory)"
 # shellcheck disable=SC2086
-sh "$ASSERT_NO_KEY" -m 5000000 -P 'Failed to derive HkdfSha256 key from secret' -F 'password_=' $BINARIES
+sh "$ASSERT_NO_KEY" -m 5000000 -P 'Failed to derive HkdfSha256 key from secret' -F 'password_=' -F 'secret len' -F 'raw key len' $BINARIES
 echo "::endgroup::"
 gate_ok G1
 

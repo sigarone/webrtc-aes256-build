@@ -1,0 +1,30 @@
+Do not log anything about frame keys, not even their length.
+
+diff --git a/api/crypto/frame_crypto_transformer.cc b/api/crypto/frame_crypto_transformer.cc
+index c03631e..959d6de 100644
+--- a/api/crypto/frame_crypto_transformer.cc
++++ b/api/crypto/frame_crypto_transformer.cc
+@@ -247,11 +247,6 @@ int DeriveHkdfSha256FromSecret(const std::vector<uint8_t>& secret,
+     return ErrorUnexpected;
+   }
+ 
+-  // Never log key material: only sizes.
+-  RTC_LOG(LS_VERBOSE) << "Derived HKDF-SHA256 key, secret len "
+-                      << secret.size() << ", salt len " << salt.size()
+-                      << ", derived key len " << derived_key.size();
+-
+   return Success;
+ }
+ 
+@@ -269,11 +264,6 @@ int DerivePBKDF2KeyFromRawKey(const std::vector<uint8_t> raw_key,
+     return ErrorUnexpected;
+   }
+ 
+-  // Never log key material: only sizes.
+-  RTC_LOG(LS_VERBOSE) << "Derived PBKDF2 key, raw key len " << raw_key.size()
+-                      << ", salt len " << salt.size()
+-                      << ", derived key len " << derived_key.size();
+-
+   return Success;
+ }
+ 
