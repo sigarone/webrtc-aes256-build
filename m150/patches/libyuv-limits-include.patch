@@ -1,0 +1,28 @@
+Include <limits.h> where INT_MAX is used.
+
+diff --git a/source/convert.cc b/source/convert.cc
+index 367e3184..0e345ac2 100644
+--- a/source/convert.cc
++++ b/source/convert.cc
+@@ -10,6 +10,8 @@
+ 
+ #include "libyuv/convert.h"
+ 
++#include <limits.h>
++
+ #include "libyuv/basic_types.h"
+ #include "libyuv/cpu_id.h"
+ #include "libyuv/planar_functions.h"
+diff --git a/source/rotate_argb.cc b/source/rotate_argb.cc
+index b7d5d278..55d69e40 100644
+--- a/source/rotate_argb.cc
++++ b/source/rotate_argb.cc
+@@ -10,6 +10,8 @@
+ 
+ #include "libyuv/rotate_argb.h"
+ 
++#include <limits.h>
++
+ #include "libyuv/convert.h"
+ #include "libyuv/cpu_id.h"
+ #include "libyuv/planar_functions.h"

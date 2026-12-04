@@ -108,6 +108,8 @@ third_party/libyuv U-libyuv-957f295ea946-fix-potential-uv-coalescing-overflow-in
 third_party/libyuv U-libyuv-45258a40a0c1-fix-int-overflow-in-argbrotate-pointer-math.patch
 third_party/libyuv U-libyuv-666b4ee51445-argbrotate180-check-if-width-4-would-overflow.patch
 third_party/libyuv U-libyuv-50031d294e4e-fix-potential-int-overflows-in-scalefilterreduce.patch
+# INT_MAX without <limits.h> does not compile with the Android and iOS toolchains.
+third_party/libyuv libyuv-limits-include.patch
 #
 # Build-tooling author: P10 touches the separate 'build' repo (DEPS
 # 'src/build'), not the webrtc src tree or third_party, so it has no hunk
