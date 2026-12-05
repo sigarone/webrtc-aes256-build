@@ -1,0 +1,2551 @@
+Pre-sealed encoded audio relay (P17): carry encoded audio frames that were
+sealed elsewhere as the payload of a PeerConnection's own audio RTP stream,
+without opening them, without capturing or playing audio.
+
+Stock libwebrtc cannot do this. A frame transformer cannot create a frame from
+nothing (the frame classes are internal, bugs.webrtc.org/14708, and the factory
+only clones), and the SDKs let an app install a native transformer but not
+write one. With recording off there is no encoder frame to rewrite either.
+
+- `CreateAudioSenderFrame()` (api/frame_transformer_factory.{h,cc}, RTC_EXPORT)
+  and its twin `CreateSenderAudioFrame()` (audio/channel_send_frame_transformer_
+  delegate.{h,cc}): build the existing outgoing audio frame from parameters
+  (payload type, on-the-wire RTP timestamp, SSRC, payload, capture time, mime
+  type; speech type, no CSRCs, no audio level). The send delegate subtracts the
+  stream's start offset and SendRtpAudio adds it back, so the wire timestamp is
+  the frame's own.
+- `PresealedAudioSendRelay` (api/crypto/presealed_audio_relay.{h,cc}), a
+  FrameTransformerInterface for an audio RtpSender: every frame from the local
+  encoder is dropped and counted (fail closed). `Configure(ssrc, payloadType)`;
+  `Push(bytes)` checks the frame, in this order, and the first failure names the
+  drop: exactly 270 bytes; byte 268 == 0x0C; byte 269 < 16; IV word 1 == the
+  configured SSRC; the counter (word 2 - word 3) greater than that of the last
+  injected frame of the SSRC (not exactly one more, a producer may skip
+  counters); word 2 ahead of the previous word 2 by a positive multiple of 2880
+  in serial arithmetic. The first frame of an SSRC skips the last two. A frame
+  that passes is created with RTP timestamp = IV word 2 and handed to the send
+  stream; frames pushed before the stream sends are dropped by the stack.
+  `SetPaused()` drops every push before any check and without state change.
+  Drops are counted and logged at a limited rate (separately for encoder drops and
+  push drops) and never end anything; push(null) counts as a drop. Departure
+  pacing is not implemented (TODO in the header).
+- `PresealedAudioReceiveTap`, a FrameTransformerInterface for an audio
+  RtpReceiver: every received frame goes to an app callback with payload, SSRC,
+  timestamp, sequence number and receive time; the stack's callback is never
+  called, so the decoder gets nothing. Non-audio frames are dropped.
+- Android: org.webrtc.PresealedAudioSendRelay / PresealedAudioReceiveTap
+  implement FrameTransformer (installed with the existing setFrameTransformer
+  calls) + JNI glue. ObjC: RTCPresealedAudioSendRelay / RTCPresealedAudioReceiveTap
+  install through the native sender / receiver, as RTCFrameCryptor does.
+- Tests: api/crypto/presealed_audio_relay_unittest.cc (encoder frames dropped,
+  12 shape-guard vectors, ordering, pause, SSRC resume, tap delivery with the
+  stack callback never called, and a real FrameCryptorTransformer receiver
+  opening a relayed frame sealed by an independent sealer with the shared KAT
+  key); audio/channel_send_unittest.cc (encoder frames never reach the
+  transport, a pushed frame reaches it with timestamp, SSRC, payload type and
+  payload, a frame pushed before StartSend is dropped);
+  audio/channel_receive_unittest.cc (tap gets the frame fields).
+
+Install each class once on a sender / receiver and never put another
+transformer on the same sender / receiver while it is installed (documented in
+the Java and ObjC APIs). The tap callback runs on a network/worker thread and
+must hand frames off quickly; the Android wrapper catches and logs an exception
+of the app listener, the ObjC tap clears its handler on dealloc.
+
+Inert until an app installs the classes, like P13. Order: after P16
+(m150/series). No U-* patch touches any file of this one.
+
+Touches: api/frame_transformer_factory.{h,cc},
+audio/channel_send_frame_transformer_delegate.{h,cc}, api/crypto/BUILD.gn,
+api/crypto/presealed_audio_relay.{h,cc} (new), api/crypto/
+presealed_audio_relay_unittest.cc (new), audio/BUILD.gn,
+audio/channel_send_unittest.cc, audio/channel_receive_unittest.cc,
+sdk/android/BUILD.gn, sdk/android/api/org/webrtc/PresealedAudio*.java (new),
+sdk/android/src/jni/pc/presealed_audio_relay.cc (new), sdk/BUILD.gn,
+sdk/objc/api/peerconnection/RTCPresealedAudioRelay{.h,.mm,+Private.h} (new).
+
+diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
+index e574701..364a8e5 100644
+--- a/api/crypto/BUILD.gn
++++ b/api/crypto/BUILD.gn
+@@ -40,6 +40,25 @@ rtc_library("frame_crypto_transformer") {
+   }
+ }
+ 
++rtc_library("presealed_audio_relay") {
++  visibility = [ "*" ]
++  sources = [
++    "presealed_audio_relay.cc",
++    "presealed_audio_relay.h",
++  ]
++  deps = [
++    "..:frame_transformer_factory",
++    "..:frame_transformer_interface",
++    "..:scoped_refptr",
++    "../../rtc_base:logging",
++    "../../rtc_base:macromagic",
++    "../../rtc_base:timeutils",
++    "../../rtc_base/synchronization:mutex",
++    "../../rtc_base/system:rtc_export",
++    "../units:timestamp",
++  ]
++}
++
+ rtc_library("options") {
+   visibility = [ "*" ]
+   sources = [
+@@ -102,12 +121,18 @@ if (rtc_include_tests) {
+     sources = [
+       "frame_crypto_transformer_unittest.cc",
+       "h264_pps_id_unittest.cc",
++      "presealed_audio_relay_unittest.cc",
+       "sif_payload_unittest.cc",
+     ]
+     deps = [
+       ":crypto",
+       ":frame_crypto_transformer",
++      ":presealed_audio_relay",
++      "..:frame_transformer_factory",
+       "..:frame_transformer_interface",
++      "..:make_ref_counted",
++      "..:scoped_refptr",
++      "../units:timestamp",
+       "..:mock_transformable_audio_frame",
+       "..:mock_transformable_video_frame",
+       "../../modules/rtp_rtcp:rtp_video_header",
+diff --git a/api/crypto/presealed_audio_relay.cc b/api/crypto/presealed_audio_relay.cc
+new file mode 100644
+index 0000000..7002ead
+--- /dev/null
++++ b/api/crypto/presealed_audio_relay.cc
+@@ -0,0 +1,317 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17). See the header
++ *  for the contract.
++ */
++#include "api/crypto/presealed_audio_relay.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <memory>
++#include <optional>
++#include <span>
++#include <string>
++#include <utility>
++
++#include "api/frame_transformer_factory.h"
++#include "api/frame_transformer_interface.h"
++#include "api/scoped_refptr.h"
++#include "api/units/timestamp.h"
++#include "rtc_base/logging.h"
++#include "rtc_base/synchronization/mutex.h"
++#include "rtc_base/time_utils.h"
++
++namespace webrtc {
++
++namespace {
++
++// At most one warning per interval and object, whatever the number of drops.
++constexpr int64_t kLogIntervalMs = 5000;
++// SSRCs remembered by one relay. A stream has one SSRC; a producer that is
++// reconfigured now and then uses a handful. Past the bound one entry (the
++// lowest SSRC) is forgotten, which only drops the counter and timestamp
++// reference of an SSRC that is not the current one.
++constexpr size_t kMaxTrackedSsrcs = 8;
++constexpr uint32_t kHalfRange = 0x80000000u;
++constexpr char kMimeTypeOpus[] = "audio/opus";
++
++uint32_t ReadBe32(const uint8_t* p) {
++  return (static_cast<uint32_t>(p[0]) << 24) |
++         (static_cast<uint32_t>(p[1]) << 16) |
++         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
++}
++
++const char* ResultName(PresealedAudioSendRelay::PushResult result) {
++  switch (result) {
++    case PresealedAudioSendRelay::PushResult::kInjected:
++      return "injected";
++    case PresealedAudioSendRelay::PushResult::kPaused:
++      return "paused";
++    case PresealedAudioSendRelay::PushResult::kLength:
++      return "length";
++    case PresealedAudioSendRelay::PushResult::kTrailer:
++      return "trailer";
++    case PresealedAudioSendRelay::PushResult::kKeyIndex:
++      return "key_index";
++    case PresealedAudioSendRelay::PushResult::kSsrc:
++      return "ssrc";
++    case PresealedAudioSendRelay::PushResult::kCounter:
++      return "counter";
++    case PresealedAudioSendRelay::PushResult::kTimestamp:
++      return "timestamp";
++    case PresealedAudioSendRelay::PushResult::kNotConfigured:
++      return "not_configured";
++    case PresealedAudioSendRelay::PushResult::kNoSink:
++      return "no_sink";
++  }
++  return "unknown";
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------------------
++// PresealedAudioSendRelay
++// ---------------------------------------------------------------------------
++
++PresealedAudioSendRelay::PresealedAudioSendRelay() = default;
++PresealedAudioSendRelay::~PresealedAudioSendRelay() = default;
++
++void PresealedAudioSendRelay::Configure(uint32_t ssrc, uint8_t payload_type) {
++  MutexLock lock(&mutex_);
++  configured_ = true;
++  ssrc_ = ssrc;
++  payload_type_ = payload_type;
++  if (states_.find(ssrc) == states_.end()) {
++    if (states_.size() >= kMaxTrackedSsrcs) {
++      states_.erase(states_.begin());
++    }
++    states_[ssrc] = SsrcState();
++  }
++}
++
++void PresealedAudioSendRelay::SetPaused(bool paused) {
++  MutexLock lock(&mutex_);
++  paused_ = paused;
++}
++
++PresealedAudioSendRelay::Counters PresealedAudioSendRelay::GetCounters()
++    const {
++  MutexLock lock(&mutex_);
++  return counters_;
++}
++
++void PresealedAudioSendRelay::RegisterTransformedFrameCallback(
++    scoped_refptr<TransformedFrameCallback> callback) {
++  MutexLock lock(&mutex_);
++  callback_ = std::move(callback);
++}
++
++void PresealedAudioSendRelay::UnregisterTransformedFrameCallback() {
++  MutexLock lock(&mutex_);
++  callback_ = nullptr;
++}
++
++void PresealedAudioSendRelay::Transform(
++    std::unique_ptr<TransformableFrameInterface> frame) {
++  // Fail closed: nothing that the local encoder produces leaves through this
++  // stream, whatever the app does with its audio device.
++  MutexLock lock(&mutex_);
++  ++counters_.encoder_frames_dropped;
++  if (ShouldLogLocked(TimeMillis(), &last_encoder_log_ms_)) {
++    RTC_LOG(LS_WARNING) << "Q-AUDION presealed-relay drop encoder_frames="
++                        << counters_.encoder_frames_dropped;
++  }
++}
++
++bool PresealedAudioSendRelay::ShouldLogLocked(int64_t now_ms,
++                                             int64_t* last_ms) {
++  if (*last_ms >= 0 && now_ms - *last_ms < kLogIntervalMs) {
++    return false;
++  }
++  *last_ms = now_ms;
++  return true;
++}
++
++void PresealedAudioSendRelay::CountDropLocked(PushResult result) {
++  switch (result) {
++    case PushResult::kInjected:
++      break;
++    case PushResult::kPaused:
++      ++counters_.dropped_paused;
++      break;
++    case PushResult::kLength:
++      ++counters_.dropped_length;
++      break;
++    case PushResult::kTrailer:
++      ++counters_.dropped_trailer;
++      break;
++    case PushResult::kKeyIndex:
++      ++counters_.dropped_key_index;
++      break;
++    case PushResult::kSsrc:
++      ++counters_.dropped_ssrc;
++      break;
++    case PushResult::kCounter:
++      ++counters_.dropped_counter;
++      break;
++    case PushResult::kTimestamp:
++      ++counters_.dropped_timestamp;
++      break;
++    case PushResult::kNotConfigured:
++      ++counters_.dropped_not_configured;
++      break;
++    case PushResult::kNoSink:
++      ++counters_.dropped_no_sink;
++      break;
++  }
++}
++
++PresealedAudioSendRelay::PushResult PresealedAudioSendRelay::Push(
++    std::span<const uint8_t> frame) {
++  MutexLock lock(&mutex_);
++  const PushResult result = PushLocked(frame);
++  if (result == PushResult::kInjected) {
++    ++counters_.injected;
++    return result;
++  }
++  CountDropLocked(result);
++  if (ShouldLogLocked(TimeMillis(), &last_push_log_ms_)) {
++    RTC_LOG(LS_WARNING) << "Q-AUDION presealed-relay drop reason="
++                        << ResultName(result)
++                        << " size=" << static_cast<int>(frame.size());
++  }
++  return result;
++}
++
++PresealedAudioSendRelay::PushResult PresealedAudioSendRelay::PushLocked(
++    std::span<const uint8_t> frame) {
++  // Paused: before every other check, no state changes.
++  if (paused_) {
++    return PushResult::kPaused;
++  }
++  if (frame.size() != kPresealedFrameSize) {
++    return PushResult::kLength;
++  }
++  if (frame[kPresealedTrailerIndex] != kPresealedTrailerByte) {
++    return PushResult::kTrailer;
++  }
++  if (frame[kPresealedKeyIndexIndex] >= kPresealedKeyRingSize) {
++    return PushResult::kKeyIndex;
++  }
++  if (!configured_) {
++    return PushResult::kNotConfigured;
++  }
++  const uint8_t* iv = frame.data() + kPresealedIvOffset;
++  const uint32_t iv_ssrc = ReadBe32(iv);
++  const uint32_t w2 = ReadBe32(iv + 4);
++  const uint32_t w3 = ReadBe32(iv + 8);
++  if (iv_ssrc != ssrc_) {
++    return PushResult::kSsrc;
++  }
++  const uint32_t counter = w2 - w3;  // mod 2^32
++  SsrcState& state = states_[ssrc_];
++  if (state.has_injected) {
++    if (counter <= state.last_counter) {
++      return PushResult::kCounter;
++    }
++    const uint32_t d = w2 - state.last_timestamp;  // mod 2^32
++    if (d == 0 || d >= kHalfRange || d % kPresealedRtpTicksPerFrame != 0) {
++      return PushResult::kTimestamp;
++    }
++  }
++  if (callback_ == nullptr) {
++    // The stream does not exist yet (or is gone). Nothing is injected and the
++    // reference of the checks above stays where it was.
++    return PushResult::kNoSink;
++  }
++
++  // The capture time maps the producer's clock to the host's wall clock in
++  // the stream's RTCP sender reports. Frames are injected when they arrive.
++  int64_t now_ms = TimeMillis();
++  if (now_ms < 1) {
++    now_ms = 1;
++  }
++  std::unique_ptr<TransformableAudioFrameInterface> out =
++      CreateAudioSenderFrame(payload_type_, w2, ssrc_, frame, now_ms,
++                             kMimeTypeOpus);
++  callback_->OnTransformedFrame(std::move(out));
++  state.has_injected = true;
++  state.last_counter = counter;
++  state.last_timestamp = w2;
++  return PushResult::kInjected;
++}
++
++// ---------------------------------------------------------------------------
++// PresealedAudioReceiveTap
++// ---------------------------------------------------------------------------
++
++PresealedAudioReceiveTap::PresealedAudioReceiveTap() = default;
++PresealedAudioReceiveTap::~PresealedAudioReceiveTap() = default;
++
++void PresealedAudioReceiveTap::SetFrameCallback(FrameCallback callback) {
++  std::shared_ptr<const FrameCallback> holder;
++  if (callback) {
++    holder = std::make_shared<const FrameCallback>(std::move(callback));
++  }
++  MutexLock lock(&mutex_);
++  callback_ = std::move(holder);
++}
++
++PresealedAudioReceiveTap::Counters PresealedAudioReceiveTap::GetCounters()
++    const {
++  MutexLock lock(&mutex_);
++  return counters_;
++}
++
++void PresealedAudioReceiveTap::RegisterTransformedFrameCallback(
++    scoped_refptr<TransformedFrameCallback> callback) {
++  // Kept so the stack can unregister it, never called.
++  MutexLock lock(&mutex_);
++  stack_callback_ = std::move(callback);
++}
++
++void PresealedAudioReceiveTap::UnregisterTransformedFrameCallback() {
++  MutexLock lock(&mutex_);
++  stack_callback_ = nullptr;
++}
++
++void PresealedAudioReceiveTap::Transform(
++    std::unique_ptr<TransformableFrameInterface> frame) {
++  if (frame == nullptr) {
++    return;
++  }
++  // Only audio frames are audio frames: a tap installed on a video receiver by
++  // mistake drops what it gets instead of reading it as audio.
++  const std::string mime_type = frame->GetMimeType();
++  const bool is_audio = mime_type.compare(0, 6, "audio/") == 0;
++  std::shared_ptr<const FrameCallback> callback;
++  {
++    MutexLock lock(&mutex_);
++    if (!is_audio) {
++      ++counters_.dropped_not_audio;
++      return;
++    }
++    callback = callback_;
++    if (callback == nullptr) {
++      ++counters_.dropped_no_callback;
++      return;
++    }
++    ++counters_.delivered;
++  }
++  const TransformableAudioFrameInterface* audio =
++      static_cast<const TransformableAudioFrameInterface*>(frame.get());
++  Frame out;
++  out.payload = audio->GetData();
++  out.ssrc = audio->GetSsrc();
++  out.rtp_timestamp = audio->GetTimestamp();
++  out.sequence_number = audio->SequenceNumber();
++  const std::optional<Timestamp> receive_time = audio->ReceiveTime();
++  if (receive_time.has_value()) {
++    out.receive_time_ms = receive_time->ms();
++  }
++  // The decoder is never told: the frame ends here.
++  (*callback)(out);
++}
++
++}  // namespace webrtc
+diff --git a/api/crypto/presealed_audio_relay.h b/api/crypto/presealed_audio_relay.h
+new file mode 100644
+index 0000000..c995453
+--- /dev/null
++++ b/api/crypto/presealed_audio_relay.h
+@@ -0,0 +1,232 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *  Two frame transformers for an app that produces already-sealed encoded
++ *  audio frames elsewhere and wants a PeerConnection to carry them as the
++ *  payload of its own audio RTP stream, with the stream's SRTP and DTLS
++ *  unchanged:
++ *
++ *    PresealedAudioSendRelay   installed on an audio RtpSender. It drops
++ *        every frame that comes from the local encoder (fail closed) and
++ *        instead emits the frames the app pushes with Push(), one RTP packet
++ *        each, after a fixed shape guard. It never opens, parses or changes a
++ *        pushed frame.
++ *
++ *    PresealedAudioReceiveTap  installed on an audio RtpReceiver. It hands
++ *        every received frame, still sealed, to an app callback, and gives the
++ *        decoder nothing.
++ *
++ *  Neither class does any cryptography, captures or plays audio, or holds a
++ *  key. Both are inert until an app installs them (the same way as the
++ *  FrameCryptor), so a build that never installs them behaves exactly as
++ *  before. Stock libwebrtc cannot do this: a transformer cannot create a frame
++ *  from nothing (the frame classes are internal, bugs.webrtc.org/14708), so
++ *  the send relay creates its frames with CreateAudioSenderFrame()
++ *  (api/frame_transformer_factory.h).
++ *
++ *  Layout of a pushed frame (the frame format of FrameCryptorTransformer for
++ *  one audio frame with one clear header byte), kPresealedFrameSize bytes:
++ *
++ *    [0, 256)    one clear header byte, 239 bytes of ciphertext, 16-byte tag
++ *                (the guard never reads them)
++ *    [256, 268)  IV: BE32(ssrc) | BE32(rtp timestamp) | BE32(ts - counter)
++ *    [268]       kPresealedTrailerByte
++ *    [269]       key index, < kPresealedKeyRingSize
++ *
++ *  The RTP timestamp of the packet is the frame's own IV word 2.
++ */
++#ifndef API_CRYPTO_PRESEALED_AUDIO_RELAY_H_
++#define API_CRYPTO_PRESEALED_AUDIO_RELAY_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <memory>
++#include <optional>
++#include <span>
++
++#include "api/frame_transformer_interface.h"
++#include "api/scoped_refptr.h"
++#include "rtc_base/synchronization/mutex.h"
++#include "rtc_base/system/rtc_export.h"
++#include "rtc_base/thread_annotations.h"
++
++namespace webrtc {
++
++// Exact size of every pushed frame.
++inline constexpr size_t kPresealedFrameSize = 270;
++// The IV sits at [kPresealedIvOffset, kPresealedIvOffset + 12).
++inline constexpr size_t kPresealedIvOffset = 256;
++// Index of the trailer byte (its value is kPresealedTrailerByte) and of the
++// key index byte behind it.
++inline constexpr size_t kPresealedTrailerIndex = 268;
++inline constexpr size_t kPresealedKeyIndexIndex = 269;
++inline constexpr uint8_t kPresealedTrailerByte = 0x0C;
++// Key indices at or above this value name no slot of the key ring.
++inline constexpr uint8_t kPresealedKeyRingSize = 16;
++// One audio frame spans this many RTP ticks (60 ms at 48 kHz). Consecutive
++// pushed frames of a stream differ by a positive multiple of it.
++inline constexpr uint32_t kPresealedRtpTicksPerFrame = 2880;
++
++class RTC_EXPORT PresealedAudioSendRelay : public FrameTransformerInterface {
++ public:
++  // The value of Push()'s result. The numbers are part of the Java API
++  // (org.webrtc.PresealedAudioSendRelay) and never change.
++  enum class PushResult : int {
++    kInjected = 0,
++    kPaused = 1,
++    kLength = 2,
++    kTrailer = 3,
++    kKeyIndex = 4,
++    kSsrc = 5,
++    kCounter = 6,
++    kTimestamp = 7,
++    kNotConfigured = 8,
++    kNoSink = 9,
++  };
++
++  struct Counters {
++    // Frames from the local encoder, all dropped.
++    uint64_t encoder_frames_dropped = 0;
++    // Pushed frames handed to the send stream.
++    uint64_t injected = 0;
++    // Pushed frames dropped, by the check that named the drop.
++    uint64_t dropped_paused = 0;
++    uint64_t dropped_length = 0;
++    uint64_t dropped_trailer = 0;
++    uint64_t dropped_key_index = 0;
++    uint64_t dropped_ssrc = 0;
++    uint64_t dropped_counter = 0;
++    uint64_t dropped_timestamp = 0;
++    uint64_t dropped_not_configured = 0;
++    uint64_t dropped_no_sink = 0;
++  };
++
++  PresealedAudioSendRelay();
++
++  // Sets the SSRC of the stream and the payload type its packets carry. Call
++  // it once the stream's SSRC and negotiated codec are known and again
++  // whenever either changes. A SSRC configured before keeps the counter and
++  // timestamp of its last injected frame (a producer that goes back to an SSRC
++  // continues its numbering). Nothing is injected before the first call.
++  void Configure(uint32_t ssrc, uint8_t payload_type);
++
++  // While paused, every pushed frame is dropped before any other check and
++  // without changing any state (the last injected frame of each SSRC stays the
++  // reference of the counter and timestamp checks).
++  void SetPaused(bool paused);
++
++  // Hands one pre-sealed frame to the send stream, in arrival order. The
++  // checks run in this order and the first that fails names the drop:
++  //   1. the frame is exactly kPresealedFrameSize bytes;
++  //   2. byte 268 is kPresealedTrailerByte;
++  //   3. byte 269 is below kPresealedKeyRingSize;
++  //   4. IV word 1 is the configured SSRC;
++  //   5. the counter (word 2 - word 3, mod 2^32) is greater than the counter
++  //      of the last injected frame of that SSRC (not exactly one more: a
++  //      producer may discard frames, which skips counters);
++  //   6. d = (word 2 - previous word 2) mod 2^32 satisfies 0 < d < 2^31 and d
++  //      is a multiple of kPresealedRtpTicksPerFrame.
++  // Checks 5 and 6 do not apply to the first frame of an SSRC. A frame that
++  // passes is created with CreateAudioSenderFrame(), with RTP timestamp equal
++  // to IV word 2, the configured SSRC and payload type, and handed to the send
++  // stream. A frame pushed before the stream is sending is dropped by the
++  // stack, as encoder output is before the stream starts. A drop is counted
++  // and logged at a limited rate; it never ends anything. Thread safe.
++  PushResult Push(std::span<const uint8_t> frame);
++
++  Counters GetCounters() const;
++
++  // TODO: optional departure shaping toward a constant 60 ms (release frame k
++  // at t0 + k*P + L instead of on arrival). Not implemented: frames leave on
++  // arrival.
++
++  // FrameTransformerInterface.
++  // Every frame that comes from the local encoder is dropped and counted.
++  void Transform(
++      std::unique_ptr<TransformableFrameInterface> frame) override;
++  void RegisterTransformedFrameCallback(
++      scoped_refptr<TransformedFrameCallback> callback) override;
++  void UnregisterTransformedFrameCallback() override;
++
++ protected:
++  ~PresealedAudioSendRelay() override;
++
++ private:
++  struct SsrcState {
++    bool has_injected = false;
++    uint32_t last_counter = 0;
++    uint32_t last_timestamp = 0;
++  };
++
++  PushResult PushLocked(std::span<const uint8_t> frame)
++      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
++  void CountDropLocked(PushResult result) RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
++  bool ShouldLogLocked(int64_t now_ms, int64_t* last_ms)
++      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
++
++  mutable Mutex mutex_;
++  scoped_refptr<TransformedFrameCallback> callback_ RTC_GUARDED_BY(mutex_);
++  bool configured_ RTC_GUARDED_BY(mutex_) = false;
++  uint32_t ssrc_ RTC_GUARDED_BY(mutex_) = 0;
++  uint8_t payload_type_ RTC_GUARDED_BY(mutex_) = 0;
++  bool paused_ RTC_GUARDED_BY(mutex_) = false;
++  std::map<uint32_t, SsrcState> states_ RTC_GUARDED_BY(mutex_);
++  Counters counters_ RTC_GUARDED_BY(mutex_);
++  int64_t last_encoder_log_ms_ RTC_GUARDED_BY(mutex_) = -1;
++  int64_t last_push_log_ms_ RTC_GUARDED_BY(mutex_) = -1;
++};
++
++class RTC_EXPORT PresealedAudioReceiveTap : public FrameTransformerInterface {
++ public:
++  // One received frame. `payload` is valid only during the callback.
++  struct Frame {
++    std::span<const uint8_t> payload;
++    uint32_t ssrc = 0;
++    uint32_t rtp_timestamp = 0;
++    std::optional<uint16_t> sequence_number;
++    // Arrival time of the packet in milliseconds on the stack's clock, if
++    // known.
++    std::optional<int64_t> receive_time_ms;
++  };
++  using FrameCallback = std::function<void(const Frame&)>;
++
++  struct Counters {
++    uint64_t delivered = 0;
++    uint64_t dropped_no_callback = 0;
++    uint64_t dropped_not_audio = 0;
++  };
++
++  PresealedAudioReceiveTap();
++
++  // Sets (or, with an empty function, clears) the callback. It runs on the
++  // thread that receives the stream's packets, outside any lock of the tap,
++  // so it can be replaced from inside itself. It must return quickly.
++  void SetFrameCallback(FrameCallback callback);
++
++  Counters GetCounters() const;
++
++  // FrameTransformerInterface. Every received frame goes to the callback; the
++  // callback registered by the stack is never called, so the decoder gets
++  // nothing.
++  void Transform(
++      std::unique_ptr<TransformableFrameInterface> frame) override;
++  void RegisterTransformedFrameCallback(
++      scoped_refptr<TransformedFrameCallback> callback) override;
++  void UnregisterTransformedFrameCallback() override;
++
++ protected:
++  ~PresealedAudioReceiveTap() override;
++
++ private:
++  mutable Mutex mutex_;
++  std::shared_ptr<const FrameCallback> callback_ RTC_GUARDED_BY(mutex_);
++  scoped_refptr<TransformedFrameCallback> stack_callback_
++      RTC_GUARDED_BY(mutex_);
++  Counters counters_ RTC_GUARDED_BY(mutex_);
++};
++
++}  // namespace webrtc
++
++#endif  // API_CRYPTO_PRESEALED_AUDIO_RELAY_H_
+diff --git a/api/crypto/presealed_audio_relay_unittest.cc b/api/crypto/presealed_audio_relay_unittest.cc
+new file mode 100644
+index 0000000..63b34a3
+--- /dev/null
++++ b/api/crypto/presealed_audio_relay_unittest.cc
+@@ -0,0 +1,677 @@
++/*
++ *  Tests of the pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *    PresealedAudioSendRelay.*   the send relay on its own: encoder frames are
++ *                                dropped, a pushed frame reaches the send
++ *                                stream's callback with its own timestamp,
++ *                                SSRC and payload type, every shape-guard
++ *                                check drops (12 guard vectors, below).
++ *    PresealedAudioReceiveTap.*  the receive tap on its own.
++ *    PresealedAudioInterop.*     a real FrameCryptorTransformer receiver opens
++ *                                a frame that an independent sealer made and
++ *                                the relay carried, with the key of the shared
++ *                                frame-crypto KAT (m150/kat).
++ *
++ *  The stream-level tests (the packet that reaches the transport, a frame
++ *  pushed before the stream sends) are in audio/channel_send_unittest.cc.
++ */
++
++#include <openssl/aead.h>
++
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <iterator>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "api/crypto/frame_crypto_transformer.h"
++#include "api/crypto/presealed_audio_relay.h"
++#include "api/frame_transformer_interface.h"
++#include "api/make_ref_counted.h"
++#include "api/scoped_refptr.h"
++#include "api/test/mock_transformable_audio_frame.h"
++#include "api/units/timestamp.h"
++#include "rtc_base/thread.h"
++#include "test/gmock.h"
++#include "test/gtest.h"
++
++namespace webrtc {
++namespace {
++
++using PushResult = PresealedAudioSendRelay::PushResult;
++
++constexpr uint32_t kGuardSsrc = 472238044u;
++constexpr uint8_t kPayloadType = 111;
++// The reference frame of the guard vectors: the last injected frame of the
++// SSRC has counter 0 and this timestamp.
++constexpr uint32_t kFirstTimestamp = 0xFFFFD000u;
++
++void WriteBe32(uint8_t* p, uint32_t v) {
++  p[0] = static_cast<uint8_t>(v >> 24);
++  p[1] = static_cast<uint8_t>(v >> 16);
++  p[2] = static_cast<uint8_t>(v >> 8);
++  p[3] = static_cast<uint8_t>(v);
++}
++
++// A frame of the pushed layout. Bytes [0, 256) are filler: the relay never
++// reads them.
++std::vector<uint8_t> MakeFrame(uint32_t iv_ssrc,
++                               uint32_t w2,
++                               uint32_t counter,
++                               uint8_t key_index = 0,
++                               uint8_t trailer = kPresealedTrailerByte) {
++  std::vector<uint8_t> frame(kPresealedFrameSize);
++  for (size_t i = 0; i < kPresealedIvOffset; ++i) {
++    frame[i] = static_cast<uint8_t>(i * 7 + 3);
++  }
++  WriteBe32(&frame[kPresealedIvOffset], iv_ssrc);
++  WriteBe32(&frame[kPresealedIvOffset + 4], w2);
++  WriteBe32(&frame[kPresealedIvOffset + 8], w2 - counter);
++  frame[kPresealedTrailerIndex] = trailer;
++  frame[kPresealedKeyIndexIndex] = key_index;
++  return frame;
++}
++
++// Records what the send stream would receive from the relay.
++class RecordingSink : public TransformedFrameCallback {
++ public:
++  struct Recorded {
++    std::vector<uint8_t> data;
++    uint32_t timestamp = 0;
++    uint32_t ssrc = 0;
++    uint8_t payload_type = 0;
++    TransformableFrameInterface::Direction direction =
++        TransformableFrameInterface::Direction::kUnknown;
++    std::string mime_type;
++    TransformableAudioFrameInterface::FrameType type =
++        TransformableAudioFrameInterface::FrameType::kEmptyFrame;
++    std::optional<Timestamp> capture_time;
++  };
++
++  void OnTransformedFrame(
++      std::unique_ptr<TransformableFrameInterface> frame) override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    Recorded r;
++    std::span<const uint8_t> data = frame->GetData();
++    r.data.assign(data.begin(), data.end());
++    r.timestamp = frame->GetTimestamp();
++    r.ssrc = frame->GetSsrc();
++    r.payload_type = frame->GetPayloadType();
++    r.direction = frame->GetDirection();
++    r.mime_type = frame->GetMimeType();
++    r.capture_time = frame->CaptureTime();
++    r.type = static_cast<TransformableAudioFrameInterface*>(frame.get())
++                 ->Type();
++    frames_.push_back(std::move(r));
++    cv_.notify_all();
++  }
++
++  size_t Count() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return frames_.size();
++  }
++  Recorded Frame(size_t i) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return frames_.at(i);
++  }
++  bool WaitForCount(size_t count, int timeout_ms = 15000) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&] { return frames_.size() >= count; });
++  }
++
++ private:
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  std::vector<Recorded> frames_;
++};
++
++struct RelayFixture {
++  RelayFixture() {
++    relay = make_ref_counted<PresealedAudioSendRelay>();
++    sink = make_ref_counted<RecordingSink>();
++    FrameTransformerInterface* iface = relay.get();
++    iface->RegisterTransformedFrameCallback(sink);
++    relay->Configure(kGuardSsrc, kPayloadType);
++  }
++  PushResult Push(const std::vector<uint8_t>& frame) {
++    return relay->Push(frame);
++  }
++  scoped_refptr<PresealedAudioSendRelay> relay;
++  scoped_refptr<RecordingSink> sink;
++};
++
++// A received frame as the stack's receive delegate hands it to a transformer.
++class IncomingTestFrame : public MockTransformableAudioFrame {
++ public:
++  IncomingTestFrame(std::vector<uint8_t> data,
++                    uint32_t ssrc,
++                    uint32_t timestamp,
++                    std::optional<uint16_t> sequence_number,
++                    std::optional<Timestamp> receive_time,
++                    std::string mime_type)
++      : data_(std::move(data)),
++        ssrc_(ssrc),
++        timestamp_(timestamp),
++        sequence_number_(sequence_number),
++        receive_time_(receive_time),
++        mime_type_(std::move(mime_type)) {}
++  std::span<const uint8_t> GetData() const override { return data_; }
++  uint32_t GetSsrc() const override { return ssrc_; }
++  uint32_t GetTimestamp() const override { return timestamp_; }
++  Direction GetDirection() const override { return Direction::kReceiver; }
++  std::string GetMimeType() const override { return mime_type_; }
++  const std::optional<uint16_t> SequenceNumber() const override {
++    return sequence_number_;
++  }
++  std::optional<Timestamp> ReceiveTime() const override {
++    return receive_time_;
++  }
++
++ private:
++  std::vector<uint8_t> data_;
++  uint32_t ssrc_;
++  uint32_t timestamp_;
++  std::optional<uint16_t> sequence_number_;
++  std::optional<Timestamp> receive_time_;
++  std::string mime_type_;
++};
++
++// A callback that must never be called (the stack's callback of a tap).
++class ForbiddenCallback : public TransformedFrameCallback {
++ public:
++  void OnTransformedFrame(
++      std::unique_ptr<TransformableFrameInterface> frame) override {
++    ++calls;
++  }
++  int calls = 0;
++};
++
++// ---------------------------------------------------------------------------
++// Send relay
++// ---------------------------------------------------------------------------
++
++TEST(PresealedAudioSendRelay, EncoderFramesAreDroppedAndNeverForwarded) {
++  RelayFixture f;
++  FrameTransformerInterface* iface = f.relay.get();
++  for (int i = 0; i < 3; ++i) {
++    iface->Transform(std::make_unique<::testing::NiceMock<
++                         MockTransformableAudioFrame>>());
++  }
++  EXPECT_EQ(f.sink->Count(), 0u);
++  EXPECT_EQ(f.relay->GetCounters().encoder_frames_dropped, 3u);
++  EXPECT_EQ(f.relay->GetCounters().injected, 0u);
++}
++
++TEST(PresealedAudioSendRelay, EncoderFramesAreDroppedWithoutAnySink) {
++  auto relay = make_ref_counted<PresealedAudioSendRelay>();
++  FrameTransformerInterface* iface = relay.get();
++  iface->Transform(
++      std::make_unique<::testing::NiceMock<MockTransformableAudioFrame>>());
++  EXPECT_EQ(relay->GetCounters().encoder_frames_dropped, 1u);
++}
++
++TEST(PresealedAudioSendRelay, PushedFrameCarriesItsOwnTimestampSsrcAndPayloadType) {
++  RelayFixture f;
++  const std::vector<uint8_t> frame =
++      MakeFrame(kGuardSsrc, kFirstTimestamp, 0, /*key_index=*/5);
++  ASSERT_EQ(f.Push(frame), PushResult::kInjected);
++  ASSERT_EQ(f.sink->Count(), 1u);
++  const RecordingSink::Recorded r = f.sink->Frame(0);
++  EXPECT_EQ(r.data, frame);
++  EXPECT_EQ(r.timestamp, kFirstTimestamp);
++  EXPECT_EQ(r.ssrc, kGuardSsrc);
++  EXPECT_EQ(r.payload_type, kPayloadType);
++  EXPECT_EQ(r.direction, TransformableFrameInterface::Direction::kSender);
++  EXPECT_EQ(r.type, TransformableAudioFrameInterface::FrameType::kAudioFrameSpeech);
++  EXPECT_EQ(r.mime_type, "audio/opus");
++  EXPECT_TRUE(r.capture_time.has_value());
++  EXPECT_EQ(f.relay->GetCounters().injected, 1u);
++}
++
++// The twelve vectors of the host shape guard, as neutral test data. Every one
++// is judged against the same state: the SSRC is configured and the last
++// injected frame of that SSRC has counter 0 and kFirstTimestamp.
++struct GuardCase {
++  const char* name;
++  int length_delta;  // bytes added to (or removed from) the 270-byte frame
++  uint8_t trailer;
++  uint8_t key_index;
++  uint32_t iv_ssrc;
++  uint32_t w2;
++  uint32_t counter;
++  PushResult expected;
++};
++
++const GuardCase kGuardCases[] = {
++    {"next-frame", 0, 0x0C, 0, kGuardSsrc, 0xFFFFDB40u, 1,
++     PushResult::kInjected},
++    {"timestamp-gap-of-ten-frames", 0, 0x0C, 0, kGuardSsrc, 16512u, 1,
++     PushResult::kInjected},
++    {"counter-gap-after-discarded-frames", 0, 0x0C, 0, kGuardSsrc,
++     0xFFFFDB40u, 5, PushResult::kInjected},
++    {"length-269", -1, 0x0C, 0, kGuardSsrc, 0xFFFFDB40u, 1,
++     PushResult::kLength},
++    {"length-271", 1, 0x0C, 0, kGuardSsrc, 0xFFFFDB40u, 1,
++     PushResult::kLength},
++    {"trailer-0x0d", 0, 0x0D, 0, kGuardSsrc, 0xFFFFDB40u, 1,
++     PushResult::kTrailer},
++    {"key-index-16", 0, 0x0C, 16, kGuardSsrc, 0xFFFFDB40u, 1,
++     PushResult::kKeyIndex},
++    {"other-ssrc", 0, 0x0C, 0, 0x1FA806A7u, 0xFFFFDB40u, 1,
++     PushResult::kSsrc},
++    {"counter-repeated", 0, 0x0C, 0, kGuardSsrc, 0xFFFFDB40u, 0,
++     PushResult::kCounter},
++    {"timestamp-repeated", 0, 0x0C, 0, kGuardSsrc, kFirstTimestamp, 1,
++     PushResult::kTimestamp},
++    {"timestamp-half-a-frame", 0, 0x0C, 0, kGuardSsrc, 0xFFFFD5A0u, 1,
++     PushResult::kTimestamp},
++    {"timestamp-behind", 0, 0x0C, 0, kGuardSsrc, 0xFFFFC4C0u, 1,
++     PushResult::kTimestamp},
++};
++
++TEST(PresealedAudioSendRelay, ShapeGuardVectors) {
++  ASSERT_EQ(std::size(kGuardCases), 12u);
++  for (const GuardCase& c : kGuardCases) {
++    RelayFixture f;
++    ASSERT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp, 0)),
++              PushResult::kInjected)
++        << c.name;
++    std::vector<uint8_t> frame =
++        MakeFrame(c.iv_ssrc, c.w2, c.counter, c.key_index, c.trailer);
++    if (c.length_delta < 0) {
++      frame.resize(frame.size() - 1);
++    } else if (c.length_delta > 0) {
++      frame.push_back(0);
++    }
++    EXPECT_EQ(f.Push(frame), c.expected) << c.name;
++    const bool injected = c.expected == PushResult::kInjected;
++    // Only a frame that passes reaches the send stream.
++    EXPECT_EQ(f.sink->Count(), injected ? 2u : 1u) << c.name;
++    if (injected) {
++      EXPECT_EQ(f.sink->Frame(1).timestamp, c.w2) << c.name;
++      EXPECT_EQ(f.sink->Frame(1).data, frame) << c.name;
++    }
++    EXPECT_EQ(f.relay->GetCounters().injected, injected ? 2u : 1u) << c.name;
++  }
++}
++
++TEST(PresealedAudioSendRelay, EachDropIsCountedByItsCheck) {
++  RelayFixture f;
++  ASSERT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp, 0)),
++            PushResult::kInjected);
++  for (const GuardCase& c : kGuardCases) {
++    std::vector<uint8_t> frame =
++        MakeFrame(c.iv_ssrc, c.w2, c.counter, c.key_index, c.trailer);
++    if (c.length_delta < 0) {
++      frame.resize(frame.size() - 1);
++    } else if (c.length_delta > 0) {
++      frame.push_back(0);
++    }
++    if (c.expected != PushResult::kInjected) {
++      EXPECT_EQ(f.Push(frame), c.expected) << c.name;
++    }
++  }
++  const PresealedAudioSendRelay::Counters counters = f.relay->GetCounters();
++  EXPECT_EQ(counters.dropped_length, 2u);
++  EXPECT_EQ(counters.dropped_trailer, 1u);
++  EXPECT_EQ(counters.dropped_key_index, 1u);
++  EXPECT_EQ(counters.dropped_ssrc, 1u);
++  EXPECT_EQ(counters.dropped_counter, 1u);
++  EXPECT_EQ(counters.dropped_timestamp, 3u);
++  EXPECT_EQ(counters.injected, 1u);
++  EXPECT_EQ(f.sink->Count(), 1u);
++}
++
++TEST(PresealedAudioSendRelay, ChecksRunInTheDocumentedOrder) {
++  RelayFixture f;
++  ASSERT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp, 0)),
++            PushResult::kInjected);
++  // Wrong length and wrong trailer: the length names the drop.
++  std::vector<uint8_t> frame = MakeFrame(kGuardSsrc, 0xFFFFDB40u, 1, 0, 0x0D);
++  frame.push_back(0);
++  EXPECT_EQ(f.Push(frame), PushResult::kLength);
++  // Wrong trailer and wrong key index: the trailer names the drop.
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, 0xFFFFDB40u, 1, 99, 0x0D)),
++            PushResult::kTrailer);
++  // Wrong key index and wrong SSRC: the key index names the drop.
++  EXPECT_EQ(f.Push(MakeFrame(0x1FA806A7u, 0xFFFFDB40u, 1, 99)),
++            PushResult::kKeyIndex);
++  // Wrong SSRC and a repeated counter: the SSRC names the drop.
++  EXPECT_EQ(f.Push(MakeFrame(0x1FA806A7u, kFirstTimestamp, 0)),
++            PushResult::kSsrc);
++  // A repeated counter and a repeated timestamp: the counter names the drop.
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp, 0)),
++            PushResult::kCounter);
++}
++
++TEST(PresealedAudioSendRelay, FirstFrameOfAnSsrcSkipsTheCounterAndTimestampChecks) {
++  RelayFixture f;
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, 0x12345678u, 0xF0000000u)),
++            PushResult::kInjected);
++  // The next frame is judged against it: counter 0xF0000000 is the bar now.
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, 0x12345678u + 2880u, 1)),
++            PushResult::kCounter);
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, 0x12345678u + 2880u, 0xF0000001u)),
++            PushResult::kInjected);
++}
++
++TEST(PresealedAudioSendRelay, NothingIsInjectedBeforeConfigureOrBeforeASink) {
++  auto relay = make_ref_counted<PresealedAudioSendRelay>();
++  auto sink = make_ref_counted<RecordingSink>();
++  FrameTransformerInterface* iface = relay.get();
++  const std::vector<uint8_t> frame = MakeFrame(kGuardSsrc, kFirstTimestamp, 0);
++  EXPECT_EQ(relay->Push(frame), PushResult::kNotConfigured);
++  relay->Configure(kGuardSsrc, kPayloadType);
++  // The stream does not exist yet: dropped, and the frame leaves no state, so
++  // the same frame passes once the stream registers.
++  EXPECT_EQ(relay->Push(frame), PushResult::kNoSink);
++  iface->RegisterTransformedFrameCallback(sink);
++  EXPECT_EQ(relay->Push(frame), PushResult::kInjected);
++  EXPECT_EQ(sink->Count(), 1u);
++  iface->UnregisterTransformedFrameCallback();
++  EXPECT_EQ(relay->Push(MakeFrame(kGuardSsrc, kFirstTimestamp + 2880u, 1)),
++            PushResult::kNoSink);
++  EXPECT_EQ(sink->Count(), 1u);
++  const PresealedAudioSendRelay::Counters counters = relay->GetCounters();
++  EXPECT_EQ(counters.dropped_not_configured, 1u);
++  EXPECT_EQ(counters.dropped_no_sink, 2u);
++}
++
++TEST(PresealedAudioSendRelay, PausedDropsBeforeTheShapeGuardAndChangesNoState) {
++  RelayFixture f;
++  ASSERT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp, 0)),
++            PushResult::kInjected);
++  f.relay->SetPaused(true);
++  // Garbage and a valid next frame are both "paused", not "length".
++  EXPECT_EQ(f.relay->Push(std::vector<uint8_t>(3)), PushResult::kPaused);
++  const std::vector<uint8_t> next =
++      MakeFrame(kGuardSsrc, kFirstTimestamp + 2880u, 1);
++  EXPECT_EQ(f.Push(next), PushResult::kPaused);
++  EXPECT_EQ(f.sink->Count(), 1u);
++  f.relay->SetPaused(false);
++  // The reference of the checks is still the frame injected before the pause.
++  EXPECT_EQ(f.Push(next), PushResult::kInjected);
++  EXPECT_EQ(f.sink->Count(), 2u);
++  EXPECT_EQ(f.relay->GetCounters().dropped_paused, 2u);
++}
++
++TEST(PresealedAudioSendRelay, ASsrcConfiguredBeforeResumesItsCounter) {
++  RelayFixture f;
++  const uint32_t other_ssrc = 77;
++  ASSERT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp, 0)),
++            PushResult::kInjected);
++  ASSERT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp + 2880u, 1)),
++            PushResult::kInjected);
++  f.relay->Configure(other_ssrc, kPayloadType);
++  // The first frame of a new SSRC starts its own numbering.
++  EXPECT_EQ(f.Push(MakeFrame(other_ssrc, 1000, 0)), PushResult::kInjected);
++  // Frames of the previous SSRC no longer match.
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp + 5760u, 2)),
++            PushResult::kSsrc);
++  f.relay->Configure(kGuardSsrc, kPayloadType);
++  // Back on the first SSRC its counter continues: counter 1 is not above 1.
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp + 5760u, 1)),
++            PushResult::kCounter);
++  EXPECT_EQ(f.Push(MakeFrame(kGuardSsrc, kFirstTimestamp + 5760u, 2)),
++            PushResult::kInjected);
++}
++
++// ---------------------------------------------------------------------------
++// Receive tap
++// ---------------------------------------------------------------------------
++
++TEST(PresealedAudioReceiveTap, EveryFrameGoesToTheCallbackAndTheStackGetsNothing) {
++  auto tap = make_ref_counted<PresealedAudioReceiveTap>();
++  auto stack = make_ref_counted<ForbiddenCallback>();
++  FrameTransformerInterface* iface = tap.get();
++  iface->RegisterTransformedFrameCallback(stack);
++
++  std::vector<PresealedAudioReceiveTap::Frame> seen;
++  std::vector<std::vector<uint8_t>> payloads;
++  tap->SetFrameCallback([&](const PresealedAudioReceiveTap::Frame& frame) {
++    seen.push_back(frame);
++    payloads.emplace_back(frame.payload.begin(), frame.payload.end());
++  });
++
++  const std::vector<uint8_t> sealed = MakeFrame(kGuardSsrc, kFirstTimestamp, 0);
++  iface->Transform(std::make_unique<IncomingTestFrame>(
++      sealed, 1234u, 0xFFFFD000u, std::optional<uint16_t>(65535),
++      std::optional<Timestamp>(Timestamp::Millis(123456)), "audio/opus"));
++  iface->Transform(std::make_unique<IncomingTestFrame>(
++      std::vector<uint8_t>{1, 2, 3}, 5678u, 7u, std::nullopt, std::nullopt,
++      "audio/x-unknown"));
++
++  ASSERT_EQ(seen.size(), 2u);
++  EXPECT_EQ(payloads[0], sealed);
++  EXPECT_EQ(seen[0].ssrc, 1234u);
++  EXPECT_EQ(seen[0].rtp_timestamp, 0xFFFFD000u);
++  ASSERT_TRUE(seen[0].sequence_number.has_value());
++  EXPECT_EQ(*seen[0].sequence_number, 65535);
++  ASSERT_TRUE(seen[0].receive_time_ms.has_value());
++  EXPECT_EQ(*seen[0].receive_time_ms, 123456);
++  EXPECT_EQ(payloads[1], (std::vector<uint8_t>{1, 2, 3}));
++  EXPECT_EQ(seen[1].ssrc, 5678u);
++  EXPECT_FALSE(seen[1].sequence_number.has_value());
++  EXPECT_FALSE(seen[1].receive_time_ms.has_value());
++  // The decoder's callback is never called: no frame reaches the jitter buffer.
++  EXPECT_EQ(stack->calls, 0);
++  EXPECT_EQ(tap->GetCounters().delivered, 2u);
++}
++
++TEST(PresealedAudioReceiveTap, WithoutACallbackOrWithVideoTheFrameIsDropped) {
++  auto tap = make_ref_counted<PresealedAudioReceiveTap>();
++  auto stack = make_ref_counted<ForbiddenCallback>();
++  FrameTransformerInterface* iface = tap.get();
++  iface->RegisterTransformedFrameCallback(stack);
++  iface->Transform(std::make_unique<IncomingTestFrame>(
++      std::vector<uint8_t>{1}, 1u, 1u, std::nullopt, std::nullopt,
++      "audio/opus"));
++  EXPECT_EQ(tap->GetCounters().dropped_no_callback, 1u);
++
++  int calls = 0;
++  tap->SetFrameCallback(
++      [&](const PresealedAudioReceiveTap::Frame&) { ++calls; });
++  iface->Transform(std::make_unique<IncomingTestFrame>(
++      std::vector<uint8_t>{1}, 1u, 1u, std::nullopt, std::nullopt,
++      "video/vp8"));
++  EXPECT_EQ(calls, 0);
++  EXPECT_EQ(tap->GetCounters().dropped_not_audio, 1u);
++
++  tap->SetFrameCallback(nullptr);
++  iface->Transform(std::make_unique<IncomingTestFrame>(
++      std::vector<uint8_t>{1}, 1u, 1u, std::nullopt, std::nullopt,
++      "audio/opus"));
++  EXPECT_EQ(calls, 0);
++  EXPECT_EQ(tap->GetCounters().dropped_no_callback, 2u);
++  EXPECT_EQ(stack->calls, 0);
++}
++
++TEST(PresealedAudioReceiveTap, TheCallbackCanReplaceItselfWhileRunning) {
++  auto tap = make_ref_counted<PresealedAudioReceiveTap>();
++  FrameTransformerInterface* iface = tap.get();
++  int first_calls = 0;
++  int second_calls = 0;
++  tap->SetFrameCallback([&](const PresealedAudioReceiveTap::Frame&) {
++    ++first_calls;
++    tap->SetFrameCallback(
++        [&](const PresealedAudioReceiveTap::Frame&) { ++second_calls; });
++  });
++  for (int i = 0; i < 3; ++i) {
++    iface->Transform(std::make_unique<IncomingTestFrame>(
++        std::vector<uint8_t>{1}, 1u, 1u, std::nullopt, std::nullopt,
++        "audio/opus"));
++  }
++  EXPECT_EQ(first_calls, 1);
++  EXPECT_EQ(second_calls, 2);
++}
++
++// ---------------------------------------------------------------------------
++// Interop: a real FrameCryptorTransformer receiver opens a relayed frame.
++// ---------------------------------------------------------------------------
++
++// One opus case of the shared frame-crypto KAT (m150/kat/
++// group-calls-v2-frame-crypto.json, sender "A", key slot 1): the participant
++// the receiver's key is stored under, the frame key and the AES-256 key the
++// internal HKDF step derives from it, and the sender's SSRC. These are public
++// test vectors.
++constexpr char kKatParticipant[] = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
++constexpr int kKatKeyIndex = 1;
++constexpr char kKatFrameKeyHex[] =
++    "36b7996380acae09e5ad154dcfeb9c413ecadebd660a6764df58c3bf0e94ed6d";
++constexpr char kKatAesKeyHex[] =
++    "34f6bb80fe2f86883af6e92893eecdcb53048cc5e56a9bf856677b4e1255ac14";
++constexpr uint32_t kKatSsrc = 287454020u;
++constexpr uint32_t kKatRtpTimestamp = 268439552u;
++
++std::vector<uint8_t> FromHex(const std::string& hex) {
++  std::vector<uint8_t> out;
++  for (size_t i = 0; i + 1 < hex.size(); i += 2) {
++    out.push_back(static_cast<uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
++  }
++  return out;
++}
++
++// An independent sealer, not the code under test: the frame format of the
++// FrameCryptor for one audio frame with one clear header byte, made with the
++// AES-256 key of the vector directly.
++std::vector<uint8_t> SealOpusFrame(const std::vector<uint8_t>& aes_key,
++                                   const std::vector<uint8_t>& packet,
++                                   uint32_t ssrc,
++                                   uint32_t rtp_timestamp,
++                                   uint32_t counter,
++                                   uint8_t key_index) {
++  std::vector<uint8_t> iv(12);
++  WriteBe32(&iv[0], ssrc);
++  WriteBe32(&iv[4], rtp_timestamp);
++  WriteBe32(&iv[8], rtp_timestamp - counter);
++
++  EVP_AEAD_CTX ctx;
++  EVP_AEAD_CTX_zero(&ctx);
++  const int init_ok =
++      EVP_AEAD_CTX_init(&ctx, EVP_aead_aes_256_gcm(), aes_key.data(),
++                        aes_key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr);
++  EXPECT_EQ(init_ok, 1);
++  std::vector<uint8_t> sealed(packet.size() + EVP_AEAD_MAX_OVERHEAD);
++  size_t sealed_len = 0;
++  const int seal_ok = EVP_AEAD_CTX_seal(
++      &ctx, sealed.data(), &sealed_len, sealed.size(), iv.data(), iv.size(),
++      packet.data() + 1, packet.size() - 1, packet.data(), 1);
++  EXPECT_EQ(seal_ok, 1);
++  EVP_AEAD_CTX_cleanup(&ctx);
++  sealed.resize(sealed_len);
++
++  std::vector<uint8_t> frame;
++  frame.push_back(packet[0]);
++  frame.insert(frame.end(), sealed.begin(), sealed.end());
++  frame.insert(frame.end(), iv.begin(), iv.end());
++  frame.push_back(kPresealedTrailerByte);
++  frame.push_back(key_index);
++  return frame;
++}
++
++class DecryptSink : public TransformedFrameCallback {
++ public:
++  void OnTransformedFrame(
++      std::unique_ptr<TransformableFrameInterface> frame) override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::span<const uint8_t> data = frame->GetData();
++    frames_.emplace_back(data.begin(), data.end());
++    cv_.notify_all();
++  }
++  bool WaitForCount(size_t count, int timeout_ms = 15000) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&] { return frames_.size() >= count; });
++  }
++  std::vector<uint8_t> Frame(size_t i) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return frames_.at(i);
++  }
++
++ private:
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  std::vector<std::vector<uint8_t>> frames_;
++};
++
++class ReceivedTestFrame : public MockTransformableAudioFrame {
++ public:
++  ReceivedTestFrame(std::vector<uint8_t> data, uint32_t ssrc, uint32_t timestamp)
++      : data_(std::move(data)), ssrc_(ssrc), timestamp_(timestamp) {}
++  std::span<const uint8_t> GetData() const override { return data_; }
++  void SetData(std::span<const uint8_t> data) override {
++    data_.assign(data.begin(), data.end());
++  }
++  uint32_t GetSsrc() const override { return ssrc_; }
++  uint32_t GetTimestamp() const override { return timestamp_; }
++  Direction GetDirection() const override { return Direction::kReceiver; }
++
++ private:
++  std::vector<uint8_t> data_;
++  uint32_t ssrc_;
++  uint32_t timestamp_;
++};
++
++TEST(PresealedAudioInterop, ARealFrameCryptorReceiverOpensARelayedFrame) {
++  // The opus packet: 240 bytes, one clear header byte.
++  std::vector<uint8_t> packet(240);
++  for (size_t i = 0; i < packet.size(); ++i) {
++    packet[i] = static_cast<uint8_t>(i * 13 + 5);
++  }
++  packet[0] = 0x78;
++
++  const std::vector<uint8_t> sealed =
++      SealOpusFrame(FromHex(kKatAesKeyHex), packet, kKatSsrc, kKatRtpTimestamp,
++                    /*counter=*/0, kKatKeyIndex);
++  ASSERT_EQ(sealed.size(), kPresealedFrameSize);
++
++  // Through the relay.
++  auto relay = make_ref_counted<PresealedAudioSendRelay>();
++  auto relay_sink = make_ref_counted<RecordingSink>();
++  FrameTransformerInterface* relay_iface = relay.get();
++  relay_iface->RegisterTransformedFrameCallback(relay_sink);
++  relay->Configure(kKatSsrc, kPayloadType);
++  ASSERT_EQ(relay->Push(sealed), PushResult::kInjected);
++  ASSERT_EQ(relay_sink->Count(), 1u);
++  const RecordingSink::Recorded relayed = relay_sink->Frame(0);
++  EXPECT_EQ(relayed.timestamp, kKatRtpTimestamp);
++  EXPECT_EQ(relayed.data, sealed);
++
++  // A real receiver with the same frame key opens what came out.
++  std::unique_ptr<Thread> signaling = Thread::Create();
++  signaling->SetName("presealed-interop", nullptr);
++  signaling->Start();
++  KeyProviderOptions options;
++  options.shared_key = false;
++  options.key_derivation_algorithm = KeyDerivationAlgorithm::kHKDF;
++  auto provider = make_ref_counted<DefaultKeyProviderImpl>(options);
++  provider->SetKey(kKatParticipant, kKatKeyIndex, FromHex(kKatFrameKeyHex));
++  {
++    scoped_refptr<FrameCryptorTransformer> receiver(new FrameCryptorTransformer(
++        signaling.get(), kKatParticipant,
++        FrameCryptorTransformer::MediaType::kAudioFrame,
++        FrameCryptorTransformer::Algorithm::kAesGcm, provider));
++    receiver->SetEnabled(true);
++    receiver->SetKeyIndex(kKatKeyIndex);
++    auto opened = make_ref_counted<DecryptSink>();
++    FrameTransformerInterface* receiver_iface = receiver.get();
++    receiver_iface->RegisterTransformedFrameCallback(opened);
++    receiver_iface->Transform(std::make_unique<ReceivedTestFrame>(
++        relayed.data, relayed.ssrc, relayed.timestamp));
++    ASSERT_TRUE(opened->WaitForCount(1));
++    EXPECT_EQ(opened->Frame(0), packet);
++    receiver_iface->UnregisterTransformedFrameCallback();
++  }
++  signaling->Stop();
++}
++
++}  // namespace
++}  // namespace webrtc
+diff --git a/api/frame_transformer_factory.cc b/api/frame_transformer_factory.cc
+index a619f0d..eaceae7 100644
+--- a/api/frame_transformer_factory.cc
++++ b/api/frame_transformer_factory.cc
+@@ -10,7 +10,10 @@
+ 
+ #include "api/frame_transformer_factory.h"
+ 
++#include <cstdint>
+ #include <memory>
++#include <span>
++#include <string>
+ 
+ #include "api/frame_transformer_interface.h"
+ #include "audio/channel_receive_frame_transformer_delegate.h"
+@@ -38,6 +41,17 @@ std::unique_ptr<TransformableAudioFrameInterface> CloneAudioFrame(
+   return CloneSenderAudioFrame(original);
+ }
+ 
++std::unique_ptr<TransformableAudioFrameInterface> CreateAudioSenderFrame(
++    uint8_t payload_type,
++    uint32_t rtp_timestamp,
++    uint32_t ssrc,
++    std::span<const uint8_t> payload,
++    int64_t capture_time_ms,
++    const std::string& mime_type) {
++  return CreateSenderAudioFrame(payload_type, rtp_timestamp, ssrc, payload,
++                                capture_time_ms, mime_type);
++}
++
+ std::unique_ptr<TransformableVideoFrameInterface> CloneVideoFrame(
+     TransformableVideoFrameInterface* original) {
+   // At the moment, only making sender frames from receiver frames is
+diff --git a/api/frame_transformer_factory.h b/api/frame_transformer_factory.h
+index fda6117..0771a2e 100644
+--- a/api/frame_transformer_factory.h
++++ b/api/frame_transformer_factory.h
+@@ -11,7 +11,10 @@
+ #ifndef API_FRAME_TRANSFORMER_FACTORY_H_
+ #define API_FRAME_TRANSFORMER_FACTORY_H_
+ 
++#include <cstdint>
+ #include <memory>
++#include <span>
++#include <string>
+ 
+ #include "api/frame_transformer_interface.h"
+ #include "rtc_base/system/rtc_export.h"
+@@ -33,6 +36,24 @@ RTC_EXPORT std::unique_ptr<TransformableAudioFrameInterface> CloneAudioFrame(
+     TransformableAudioFrameInterface* original);
+ RTC_EXPORT std::unique_ptr<TransformableVideoFrameInterface> CloneVideoFrame(
+     TransformableVideoFrameInterface* original);
++// Creates a new outgoing audio frame from parameters, for a transformer that
++// injects frames it did not receive from the encoder (the frame is already
++// encoded and sealed elsewhere).
++// - `rtp_timestamp` is the timestamp the packet carries on the wire. The send
++//   stream's random start offset is already included, exactly as for every
++//   other sender frame, so it is used as given.
++// - `capture_time_ms` <= 0 means no capture time.
++// - The frame type is speech and it has no contributing sources and no audio
++//   level.
++// The result is a sender frame, handed to the callback registered through
++// FrameTransformerInterface::RegisterTransformedFrameCallback().
++RTC_EXPORT std::unique_ptr<TransformableAudioFrameInterface>
++CreateAudioSenderFrame(uint8_t payload_type,
++                       uint32_t rtp_timestamp,
++                       uint32_t ssrc,
++                       std::span<const uint8_t> payload,
++                       int64_t capture_time_ms,
++                       const std::string& mime_type);
+ }  // namespace webrtc
+ 
+ #endif  // API_FRAME_TRANSFORMER_FACTORY_H_
+diff --git a/audio/BUILD.gn b/audio/BUILD.gn
+index 62b4151..722e5bd 100644
+--- a/audio/BUILD.gn
++++ b/audio/BUILD.gn
+@@ -197,6 +197,7 @@ if (rtc_include_tests) {
+       "../api/crypto:frame_decryptor_interface",
+       "../api/crypto:frame_encryptor_interface",
+       "../api/crypto:options",
++      "../api/crypto:presealed_audio_relay",
+       "../api/environment",
+       "../api/environment:environment_factory",
+       "../api/task_queue",
+@@ -262,6 +263,7 @@ if (rtc_include_tests) {
+       "../api/audio_codecs:audio_codecs_api",
+       "../api/audio_codecs:builtin_audio_decoder_factory",
+       "../api/crypto:options",
++      "../api/crypto:presealed_audio_relay",
+       "../api/environment:environment_factory",
+       "../api/units:time_delta",
+       "../api/units:timestamp",
+diff --git a/audio/channel_receive_unittest.cc b/audio/channel_receive_unittest.cc
+index c66b07d..ca5017f 100644
+--- a/audio/channel_receive_unittest.cc
++++ b/audio/channel_receive_unittest.cc
+@@ -14,6 +14,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
++#include <optional>
+ #include <span>
+ #include <vector>
+ 
+@@ -23,6 +24,7 @@
+ #include "api/audio_codecs/builtin_audio_decoder_factory.h"
+ #include "api/call/transport.h"
+ #include "api/crypto/crypto_options.h"
++#include "api/crypto/presealed_audio_relay.h"
+ #include "api/environment/environment_factory.h"
+ #include "api/make_ref_counted.h"
+ #include "api/scoped_refptr.h"
+@@ -287,6 +289,53 @@ TEST_F(ChannelReceiveTest, LogsReceivedPacketToEventLog) {
+   channel->OnRtpPacket(packet);
+ }
+ 
++// P17: the receive tap on the receive stream gets every packet's payload with
++// its SSRC, timestamp, sequence number and receive time (the decoder's callback
++// is never called: see PresealedAudioReceiveTap.*).
++TEST_F(ChannelReceiveTest, PresealedTapGetsTheReceivedFrame) {
++  auto channel = CreateTestChannelReceive();
++  auto tap = make_ref_counted<PresealedAudioReceiveTap>();
++  struct Seen {
++    std::vector<uint8_t> payload;
++    uint32_t ssrc;
++    uint32_t rtp_timestamp;
++    std::optional<uint16_t> sequence_number;
++    std::optional<int64_t> receive_time_ms;
++  };
++  std::vector<Seen> seen;
++  tap->SetFrameCallback([&](const PresealedAudioReceiveTap::Frame& frame) {
++    seen.push_back({std::vector<uint8_t>(frame.payload.begin(),
++                                          frame.payload.end()),
++                    frame.ssrc, frame.rtp_timestamp, frame.sequence_number,
++                    frame.receive_time_ms});
++  });
++  channel->SetDepacketizerToDecoderFrameTransformer(tap);
++
++  // Must start playout, otherwise packet is discarded.
++  channel->StartPlayout();
++  RtpPacketReceived packet = CreateRtpPacket();
++  packet.SetSequenceNumber(4321);
++  uint8_t* payload = packet.SetPayloadSize(100);
++  for (int i = 0; i < 100; ++i) {
++    payload[i] = static_cast<uint8_t>(i + 1);
++  }
++  const int64_t arrival_ms = time_controller_.GetClock()->TimeInMilliseconds();
++  channel->OnRtpPacket(packet);
++
++  ASSERT_EQ(seen.size(), 1u);
++  ASSERT_EQ(seen[0].payload.size(), 100u);
++  for (int i = 0; i < 100; ++i) {
++    EXPECT_EQ(seen[0].payload[i], static_cast<uint8_t>(i + 1));
++  }
++  EXPECT_EQ(seen[0].ssrc, kRemoteSsrc);
++  EXPECT_EQ(seen[0].rtp_timestamp, packet.Timestamp());
++  ASSERT_TRUE(seen[0].sequence_number.has_value());
++  EXPECT_EQ(*seen[0].sequence_number, 4321);
++  ASSERT_TRUE(seen[0].receive_time_ms.has_value());
++  EXPECT_EQ(*seen[0].receive_time_ms, arrival_ms);
++  EXPECT_EQ(tap->GetCounters().delivered, 1u);
++}
++
+ }  // namespace
+ }  // namespace voe
+ }  // namespace webrtc
+diff --git a/audio/channel_send_frame_transformer_delegate.cc b/audio/channel_send_frame_transformer_delegate.cc
+index 57079c3..7a37a11 100644
+--- a/audio/channel_send_frame_transformer_delegate.cc
++++ b/audio/channel_send_frame_transformer_delegate.cc
+@@ -268,4 +268,21 @@ std::unique_ptr<TransformableAudioFrameInterface> CloneSenderAudioFrame(
+       original->AudioLevel());
+ }
+ 
++std::unique_ptr<TransformableAudioFrameInterface> CreateSenderAudioFrame(
++    uint8_t payload_type,
++    uint32_t rtp_timestamp,
++    uint32_t ssrc,
++    std::span<const uint8_t> payload,
++    int64_t capture_time_ms,
++    const std::string& mime_type) {
++  return std::make_unique<TransformableOutgoingAudioFrame>(
++      AudioFrameType::kAudioFrameSpeech, payload_type, rtp_timestamp,
++      payload.data(), payload.size(),
++      capture_time_ms > 0
++          ? std::make_optional(static_cast<uint64_t>(capture_time_ms))
++          : std::nullopt,
++      ssrc, std::vector<uint32_t>(), mime_type,
++      /*sequence_number=*/std::nullopt, /*audio_level_dbov=*/std::nullopt);
++}
++
+ }  // namespace webrtc
+diff --git a/audio/channel_send_frame_transformer_delegate.h b/audio/channel_send_frame_transformer_delegate.h
+index 678f51f..ab14cf9 100644
+--- a/audio/channel_send_frame_transformer_delegate.h
++++ b/audio/channel_send_frame_transformer_delegate.h
+@@ -95,5 +95,17 @@ class ChannelSendFrameTransformerDelegate : public TransformedFrameCallback {
+ std::unique_ptr<TransformableAudioFrameInterface> CloneSenderAudioFrame(
+     TransformableAudioFrameInterface* original);
+ 
++// Creates a speech sender frame from parameters (see CreateAudioSenderFrame()
++// in api/frame_transformer_factory.h). `rtp_timestamp` is the on-the-wire
++// timestamp, i.e. it includes the stream's start offset. `capture_time_ms` <= 0
++// means none.
++std::unique_ptr<TransformableAudioFrameInterface> CreateSenderAudioFrame(
++    uint8_t payload_type,
++    uint32_t rtp_timestamp,
++    uint32_t ssrc,
++    std::span<const uint8_t> payload,
++    int64_t capture_time_ms,
++    const std::string& mime_type);
++
+ }  // namespace webrtc
+ #endif  // AUDIO_CHANNEL_SEND_FRAME_TRANSFORMER_DELEGATE_H_
+diff --git a/audio/channel_send_unittest.cc b/audio/channel_send_unittest.cc
+index d90cb67..b6983f0 100644
+--- a/audio/channel_send_unittest.cc
++++ b/audio/channel_send_unittest.cc
+@@ -26,6 +26,7 @@
+ #include "api/call/bitrate_allocation.h"
+ #include "api/call/transport.h"
+ #include "api/crypto/crypto_options.h"
++#include "api/crypto/presealed_audio_relay.h"
+ #include "api/environment/environment.h"
+ #include "api/field_trials.h"
+ #include "api/frame_transformer_interface.h"
+@@ -521,6 +522,132 @@ TEST_F(ChannelSendTest, FrameTransformerTakesPrecedenceOverSetCsrcs) {
+          "packet.";
+ }
+ 
++// P17: pre-sealed encoded audio relay on the send stream. A pre-sealed frame is
++// 270 bytes; only the IV, trailer and key index matter to the relay.
++std::vector<uint8_t> PresealedFrame(uint32_t ssrc,
++                                    uint32_t rtp_timestamp,
++                                    uint32_t counter) {
++  std::vector<uint8_t> frame(kPresealedFrameSize);
++  for (size_t i = 0; i < kPresealedIvOffset; ++i) {
++    frame[i] = static_cast<uint8_t>(i * 7 + 3);
++  }
++  auto put = [&frame](size_t offset, uint32_t v) {
++    frame[offset] = static_cast<uint8_t>(v >> 24);
++    frame[offset + 1] = static_cast<uint8_t>(v >> 16);
++    frame[offset + 2] = static_cast<uint8_t>(v >> 8);
++    frame[offset + 3] = static_cast<uint8_t>(v);
++  };
++  put(kPresealedIvOffset, ssrc);
++  put(kPresealedIvOffset + 4, rtp_timestamp);
++  put(kPresealedIvOffset + 8, rtp_timestamp - counter);
++  frame[kPresealedTrailerIndex] = kPresealedTrailerByte;
++  frame[kPresealedKeyIndexIndex] = 1;
++  return frame;
++}
++
++struct SentPacket {
++  uint32_t timestamp;
++  uint32_t ssrc;
++  uint8_t payload_type;
++  std::vector<uint8_t> payload;
++};
++
++TEST_F(ChannelSendTest, PresealedRelayDropsEncoderFramesAndSendsPushedFrames) {
++  auto relay = make_ref_counted<PresealedAudioSendRelay>();
++  channel_->SetEncoderToPacketizerFrameTransformer(relay);
++  relay->Configure(kSsrc, kPayloadType);
++
++  std::vector<SentPacket> sent;
++  auto send_rtp = [&](std::span<const uint8_t> data,
++                      const PacketOptions& /* options */) {
++    RtpPacketReceived packet;
++    packet.Parse(data);
++    sent.push_back({packet.Timestamp(), packet.Ssrc(),
++                    static_cast<uint8_t>(packet.PayloadType()),
++                    std::vector<uint8_t>(packet.payload().begin(),
++                                         packet.payload().end())});
++    return true;
++  };
++  EXPECT_CALL(transport_, SendRtp).WillRepeatedly(send_rtp);
++
++  channel_->StartSend();
++  // Two frames of input make the encoder produce one packet: the relay drops
++  // it, so nothing reaches the transport.
++  ProcessNextFrame();
++  ProcessNextFrame();
++  EXPECT_THAT(WaitUntil(
++                  [&] { return relay->GetCounters().encoder_frames_dropped; },
++                  Eq(1u)),
++              IsRtcOk());
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  EXPECT_TRUE(sent.empty());
++
++  // A pushed frame is sent as one packet with its own timestamp, the stream's
++  // SSRC and the payload type, and its bytes as the payload.
++  const std::vector<uint8_t> first = PresealedFrame(kSsrc, 0x89ABCDEFu, 0);
++  ASSERT_EQ(relay->Push(first), PresealedAudioSendRelay::PushResult::kInjected);
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  EXPECT_THAT(WaitUntil([&] { return sent.size(); }, Eq(1ul)), IsRtcOk());
++  ASSERT_EQ(sent.size(), 1u);
++  EXPECT_EQ(sent[0].timestamp, 0x89ABCDEFu);
++  EXPECT_EQ(sent[0].ssrc, static_cast<uint32_t>(kSsrc));
++  EXPECT_EQ(sent[0].payload_type, kPayloadType);
++  EXPECT_EQ(sent[0].payload, first);
++
++  // The timestamp of the next frame is the frame's own again, across the
++  // wrap of the 32-bit clock.
++  const std::vector<uint8_t> second =
++      PresealedFrame(kSsrc, 0x89ABCDEFu + 2880u * 100000u, 1);
++  ASSERT_EQ(relay->Push(second),
++            PresealedAudioSendRelay::PushResult::kInjected);
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  EXPECT_THAT(WaitUntil([&] { return sent.size(); }, Eq(2ul)), IsRtcOk());
++  ASSERT_EQ(sent.size(), 2u);
++  EXPECT_EQ(sent[1].timestamp, 0x89ABCDEFu + 2880u * 100000u);
++  EXPECT_EQ(sent[1].payload, second);
++
++  // A frame that fails the guard never reaches the stream.
++  EXPECT_EQ(relay->Push(PresealedFrame(kSsrc + 1, 0x89ABCDEFu + 2880u * 100001u, 2)),
++            PresealedAudioSendRelay::PushResult::kSsrc);
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  EXPECT_EQ(sent.size(), 2u);
++}
++
++TEST_F(ChannelSendTest, PresealedFramePushedBeforeStartSendIsDropped) {
++  auto relay = make_ref_counted<PresealedAudioSendRelay>();
++  channel_->SetEncoderToPacketizerFrameTransformer(relay);
++  relay->Configure(kSsrc, kPayloadType);
++
++  std::vector<SentPacket> sent;
++  auto send_rtp = [&](std::span<const uint8_t> data,
++                      const PacketOptions& /* options */) {
++    RtpPacketReceived packet;
++    packet.Parse(data);
++    sent.push_back({packet.Timestamp(), packet.Ssrc(),
++                    static_cast<uint8_t>(packet.PayloadType()),
++                    std::vector<uint8_t>(packet.payload().begin(),
++                                         packet.payload().end())});
++    return true;
++  };
++  EXPECT_CALL(transport_, SendRtp).WillRepeatedly(send_rtp);
++
++  // Let the stream register its callback with the relay.
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  const std::vector<uint8_t> early = PresealedFrame(kSsrc, 5000u, 0);
++  ASSERT_EQ(relay->Push(early), PresealedAudioSendRelay::PushResult::kInjected);
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  // The stream is not sending: the stack dropped the frame.
++  EXPECT_TRUE(sent.empty());
++
++  channel_->StartSend();
++  const std::vector<uint8_t> late = PresealedFrame(kSsrc, 5000u + 2880u, 1);
++  ASSERT_EQ(relay->Push(late), PresealedAudioSendRelay::PushResult::kInjected);
++  time_controller_.AdvanceTime(TimeDelta::Millis(10));
++  EXPECT_THAT(WaitUntil([&] { return sent.size(); }, Eq(1ul)), IsRtcOk());
++  ASSERT_EQ(sent.size(), 1u);
++  EXPECT_EQ(sent[0].payload, late);
++}
++
+ }  // namespace
+ }  // namespace voe
+ }  // namespace webrtc
+diff --git a/sdk/BUILD.gn b/sdk/BUILD.gn
+index 9f4dad3..1386691 100644
+--- a/sdk/BUILD.gn
++++ b/sdk/BUILD.gn
+@@ -1158,6 +1158,9 @@ if (is_ios || is_mac) {
+         "objc/api/peerconnection/RTCPeerConnectionFactoryOptions+Private.h",
+         "objc/api/peerconnection/RTCPeerConnectionFactoryOptions.h",
+         "objc/api/peerconnection/RTCPeerConnectionFactoryOptions.mm",
++        "objc/api/peerconnection/RTCPresealedAudioRelay+Private.h",
++        "objc/api/peerconnection/RTCPresealedAudioRelay.h",
++        "objc/api/peerconnection/RTCPresealedAudioRelay.mm",
+         "objc/api/peerconnection/RTCRtcpParameters+Private.h",
+         "objc/api/peerconnection/RTCRtcpParameters.h",
+         "objc/api/peerconnection/RTCRtcpParameters.mm",
+@@ -1253,6 +1256,7 @@ if (is_ios || is_mac) {
+         "../api:create_modular_peer_connection_factory",
+         "../api:data_channel_interface",
+         "../api/crypto:frame_crypto_transformer",
++        "../api/crypto:presealed_audio_relay",
+         "../api:dtmf_sender_interface",
+         "../api:enable_media",
+         "../api:field_trials",
+@@ -1549,6 +1553,7 @@ if (is_ios || is_mac) {
+           "objc/api/peerconnection/RTCPeerConnection.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactory.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactoryOptions.h",
++          "objc/api/peerconnection/RTCPresealedAudioRelay.h",
+           "objc/api/peerconnection/RTCRtcpParameters.h",
+           "objc/api/peerconnection/RTCRtpCapabilities.h",
+           "objc/api/peerconnection/RTCRtpCodecCapability.h",
+@@ -1700,6 +1705,7 @@ if (is_ios || is_mac) {
+           "objc/api/peerconnection/RTCPeerConnection.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactory.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactoryOptions.h",
++          "objc/api/peerconnection/RTCPresealedAudioRelay.h",
+           "objc/api/peerconnection/RTCRtcpParameters.h",
+           "objc/api/peerconnection/RTCRtpCapabilities.h",
+           "objc/api/peerconnection/RTCRtpCodecCapability.h",
+diff --git a/sdk/android/BUILD.gn b/sdk/android/BUILD.gn
+index e87d3a3..02bfd9c 100644
+--- a/sdk/android/BUILD.gn
++++ b/sdk/android/BUILD.gn
+@@ -337,6 +337,8 @@ if (is_android) {
+       "api/org/webrtc/PeerConnection.java",
+       "api/org/webrtc/PeerConnectionDependencies.java",
+       "api/org/webrtc/PeerConnectionFactory.java",
++      "api/org/webrtc/PresealedAudioReceiveTap.java",
++      "api/org/webrtc/PresealedAudioSendRelay.java",
+       "api/org/webrtc/audio/AudioProcessingComponentState.java",
+       "api/org/webrtc/audio/AudioProcessingImplementation.java",
+       "api/org/webrtc/audio/AudioProcessingState.java",
+@@ -838,6 +840,7 @@ if (current_os == "linux" || is_android) {
+       "src/jni/pc/peer_connection_factory.cc",
+       "src/jni/pc/peer_connection_factory.h",
+       "src/jni/pc/platform_certificate_verifier.cc",
++      "src/jni/pc/presealed_audio_relay.cc",
+       "src/jni/pc/platform_certificate_verifier.h",
+       "src/jni/pc/rtc_certificate.cc",
+       "src/jni/pc/rtc_certificate.h",
+@@ -908,6 +911,7 @@ if (current_os == "linux" || is_android) {
+       "../../api/crypto:frame_decryptor_interface",
+       "../../api/crypto:frame_encryptor_interface",
+       "../../api/crypto:frame_crypto_transformer",
++      "../../api/crypto:presealed_audio_relay",
+       "../../api/crypto:options",
+       "../../api/environment",
+       "../../api/environment:deprecated_global_field_trials",
+@@ -1634,6 +1638,8 @@ if (current_os == "linux" || is_android) {
+       "api/org/webrtc/MediaStreamTrack.java",
+       "api/org/webrtc/PeerConnection.java",
+       "api/org/webrtc/PeerConnectionFactory.java",
++      "api/org/webrtc/PresealedAudioReceiveTap.java",
++      "api/org/webrtc/PresealedAudioSendRelay.java",
+       "api/org/webrtc/RTCStats.java",
+       "api/org/webrtc/RTCStatsCollectorCallback.java",
+       "api/org/webrtc/RTCStatsReport.java",
+diff --git a/sdk/android/api/org/webrtc/PresealedAudioReceiveTap.java b/sdk/android/api/org/webrtc/PresealedAudioReceiveTap.java
+new file mode 100644
+index 0000000..7293f37
+--- /dev/null
++++ b/sdk/android/api/org/webrtc/PresealedAudioReceiveTap.java
+@@ -0,0 +1,119 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree.
++ */
++
++package org.webrtc;
++
++import androidx.annotation.Nullable;
++
++/**
++ * A frame transformer for an audio RtpReceiver that hands every received frame, as the sender
++ * sealed it, to the app and gives the audio decoder nothing. Nothing reaches the speaker through
++ * this receiver.
++ *
++ * <p>Install it with RtpReceiver.setFrameTransformer() when the receiver is created. Receive
++ * statistics, RTCP and NACK are updated by the stack before the frame reaches the tap, so the
++ * sender still gets real loss reports. The tap does no cryptography and holds no key.
++ *
++ * <p>Install the tap once on a receiver, and never install another transformer on the same receiver
++ * while the tap is installed.
++ *
++ * <p>The listener runs on the thread that receives the stream's packets (a network/worker thread of
++ * the stack), not on the main thread, and it blocks that thread: copy what it needs and hand the
++ * frame off to another thread quickly. An exception it throws is caught and logged (the first one
++ * and every thousandth), never propagated.
++ *
++ * <p>The tap is inert until installed. Dispose it after the receiver is gone.
++ */
++public class PresealedAudioReceiveTap implements FrameTransformer {
++  /**
++   * Receives the frames. Called on the thread that receives the stream's packets, which it blocks:
++   * return fast and hand the frame off. Must not throw.
++   */
++  public interface FrameListener {
++    /**
++     * @param payload the RTP payload, a copy owned by the callee.
++     * @param ssrc the SSRC of the packet (an unsigned 32-bit value).
++     * @param rtpTimestamp the RTP timestamp of the packet (an unsigned 32-bit value).
++     * @param sequenceNumber the RTP sequence number (0..65535), or -1 if unknown.
++     * @param receiveTimeMs the packet's arrival time in milliseconds on the stack's clock, or -1 if
++     *     unknown.
++     */
++    @CalledByNative("FrameListener")
++    void onFrame(byte[] payload, long ssrc, long rtpTimestamp, int sequenceNumber,
++        long receiveTimeMs);
++  }
++
++  private static final String TAG = "PresealedAudioReceiveTap";
++
++  // Keeps an exception of the app's listener away from native code, where it would abort the
++  // process.
++  private static final class GuardedListener implements FrameListener {
++    private final FrameListener listener;
++    private long failures;
++
++    GuardedListener(FrameListener listener) {
++      this.listener = listener;
++    }
++
++    @Override
++    public void onFrame(
++        byte[] payload, long ssrc, long rtpTimestamp, int sequenceNumber, long receiveTimeMs) {
++      try {
++        listener.onFrame(payload, ssrc, rtpTimestamp, sequenceNumber, receiveTimeMs);
++      } catch (Throwable t) {
++        failures++;
++        if (failures == 1 || failures % 1000 == 0) {
++          Logging.e(TAG, "frame listener threw, count=" + failures, t);
++        }
++      }
++    }
++  }
++
++  private long nativeTap;
++
++  public PresealedAudioReceiveTap() {
++    nativeTap = nativeCreate();
++  }
++
++  /** Sets the listener, or clears it with null. Frames that arrive without one are dropped. */
++  public void setFrameListener(@Nullable FrameListener listener) {
++    checkExists();
++    nativeSetFrameListener(nativeTap, listener == null ? null : new GuardedListener(listener));
++  }
++
++  /** Counters, in this order: frames delivered, dropped without a listener, dropped as not audio. */
++  public long[] getCounters() {
++    checkExists();
++    return nativeGetCounters(nativeTap);
++  }
++
++  @Override
++  public long getNativeFrameTransformer() {
++    checkExists();
++    return nativeGetFrameTransformer(nativeTap);
++  }
++
++  /** Releases this object's reference. An installed tap keeps running until it is replaced. */
++  public void dispose() {
++    checkExists();
++    nativeSetFrameListener(nativeTap, null);
++    JniCommon.nativeReleaseRef(nativeTap);
++    nativeTap = 0;
++  }
++
++  private void checkExists() {
++    if (nativeTap == 0) {
++      throw new IllegalStateException("PresealedAudioReceiveTap has been disposed.");
++    }
++  }
++
++  private static native long nativeCreate();
++  private static native void nativeSetFrameListener(long tap, @Nullable FrameListener listener);
++  private static native long[] nativeGetCounters(long tap);
++  private static native long nativeGetFrameTransformer(long tap);
++}
+diff --git a/sdk/android/api/org/webrtc/PresealedAudioSendRelay.java b/sdk/android/api/org/webrtc/PresealedAudioSendRelay.java
+new file mode 100644
+index 0000000..7b8e032
+--- /dev/null
++++ b/sdk/android/api/org/webrtc/PresealedAudioSendRelay.java
+@@ -0,0 +1,124 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree.
++ */
++
++package org.webrtc;
++
++/**
++ * A frame transformer for an audio RtpSender that carries already-sealed encoded audio frames
++ * produced elsewhere as the payload of the sender's own RTP stream, without opening them.
++ *
++ * <p>Install it with RtpSender.setFrameTransformer() when the sender is created, before the first
++ * offer is set, so that no packet of the stream ever leaves without it. Every frame that comes
++ * from the local audio encoder is dropped (fail closed), so the app's audio device does not need to
++ * capture anything. Frames the app hands to push() are checked (see below) and sent as one RTP
++ * packet each, with the RTP timestamp taken from the frame, the sender's SSRC and the configured
++ * payload type. The stream's SRTP, RTCP, NACK and retransmission are the stack's own.
++ *
++ * <p>A frame is exactly 270 bytes: 256 sealed bytes, a 12-byte IV (BE32 SSRC, BE32 RTP timestamp,
++ * BE32 timestamp minus counter), the byte 0x0C and a key index below 16. push() never reads the
++ * sealed bytes.
++ *
++ * <p>Install the relay once on a sender, and never install another transformer on the same sender
++ * while the relay is installed: the stack only checks that in debug builds, and in a release build
++ * a replaced transformer would leave the relay pushing into a stream that no longer exists.
++ *
++ * <p>The relay is inert until installed. Dispose it after the sender is gone.
++ */
++public class PresealedAudioSendRelay implements FrameTransformer {
++  /** push() result: the frame was handed to the send stream. */
++  public static final int PUSH_INJECTED = 0;
++  /** push() result: dropped, the relay is paused. Checked before everything else. */
++  public static final int PUSH_PAUSED = 1;
++  /** push() result: dropped, the frame is not exactly 270 bytes. */
++  public static final int PUSH_LENGTH = 2;
++  /** push() result: dropped, byte 268 is not 0x0C. */
++  public static final int PUSH_TRAILER = 3;
++  /** push() result: dropped, byte 269 is 16 or more. */
++  public static final int PUSH_KEY_INDEX = 4;
++  /** push() result: dropped, IV word 1 is not the configured SSRC. */
++  public static final int PUSH_SSRC = 5;
++  /** push() result: dropped, the counter is not above that of the last injected frame. */
++  public static final int PUSH_COUNTER = 6;
++  /** push() result: dropped, the RTP timestamp did not advance by a positive multiple of 2880. */
++  public static final int PUSH_TIMESTAMP = 7;
++  /** push() result: dropped, configure() has not been called. */
++  public static final int PUSH_NOT_CONFIGURED = 8;
++  /** push() result: dropped, the send stream does not exist (yet). */
++  public static final int PUSH_NO_SINK = 9;
++
++  private long nativeRelay;
++
++  public PresealedAudioSendRelay() {
++    nativeRelay = nativeCreate();
++  }
++
++  /**
++   * Sets the SSRC of the audio send stream (an unsigned 32-bit value) and the payload type its
++   * packets carry. Call it when the SSRC and the negotiated codec are known, and again if either
++   * changes.
++   */
++  public void configure(long ssrc, int payloadType) {
++    checkExists();
++    nativeConfigure(nativeRelay, (int) ssrc, payloadType);
++  }
++
++  /**
++   * While paused every pushed frame is dropped before any other check and without changing any
++   * state.
++   */
++  public void setPaused(boolean paused) {
++    checkExists();
++    nativeSetPaused(nativeRelay, paused);
++  }
++
++  /**
++   * Hands one frame to the send stream. Never throws for a bad frame: the result says what
++   * happened (PUSH_*), and the drop is counted and logged at a limited rate. Any thread.
++   */
++  public int push(byte[] frame) {
++    checkExists();
++    // A null frame is an empty one: dropped and counted like any other wrong length.
++    return nativePush(nativeRelay, frame == null ? new byte[0] : frame);
++  }
++
++  /**
++   * Counters, in this order: frames dropped from the local encoder, frames injected, and the pushed
++   * frames dropped by paused, length, trailer, key index, ssrc, counter, timestamp, not
++   * configured and no stream.
++   */
++  public long[] getCounters() {
++    checkExists();
++    return nativeGetCounters(nativeRelay);
++  }
++
++  @Override
++  public long getNativeFrameTransformer() {
++    checkExists();
++    return nativeGetFrameTransformer(nativeRelay);
++  }
++
++  /** Releases this object's reference. An installed relay keeps running until it is replaced. */
++  public void dispose() {
++    checkExists();
++    JniCommon.nativeReleaseRef(nativeRelay);
++    nativeRelay = 0;
++  }
++
++  private void checkExists() {
++    if (nativeRelay == 0) {
++      throw new IllegalStateException("PresealedAudioSendRelay has been disposed.");
++    }
++  }
++
++  private static native long nativeCreate();
++  private static native void nativeConfigure(long relay, int ssrc, int payloadType);
++  private static native void nativeSetPaused(long relay, boolean paused);
++  private static native int nativePush(long relay, byte[] frame);
++  private static native long[] nativeGetCounters(long relay);
++  private static native long nativeGetFrameTransformer(long relay);
++}
+diff --git a/sdk/android/src/jni/pc/presealed_audio_relay.cc b/sdk/android/src/jni/pc/presealed_audio_relay.cc
+new file mode 100644
+index 0000000..b8821cd
+--- /dev/null
++++ b/sdk/android/src/jni/pc/presealed_audio_relay.cc
+@@ -0,0 +1,191 @@
++/*
++ *  JNI glue of the pre-sealed encoded audio relay (M150 hardening, patch P17):
++ *  org.webrtc.PresealedAudioSendRelay and org.webrtc.PresealedAudioReceiveTap.
++ */
++
++#include <jni.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <span>
++#include <vector>
++
++#include "api/crypto/presealed_audio_relay.h"
++#include "api/frame_transformer_interface.h"
++#include "api/make_ref_counted.h"
++#include "api/scoped_refptr.h"
++#include "sdk/android/generated_peerconnection_jni/PresealedAudioReceiveTap_jni.h"
++#include "sdk/android/generated_peerconnection_jni/PresealedAudioSendRelay_jni.h"
++#include "sdk/android/native_api/jni/java_types.h"
++#include "sdk/android/native_api/jni/scoped_java_ref.h"
++#include "sdk/android/src/jni/jni_helpers.h"
++
++namespace webrtc {
++namespace jni {
++
++namespace {
++
++PresealedAudioSendRelay* ToRelay(jlong j_pointer) {
++  return reinterpret_cast<PresealedAudioSendRelay*>(j_pointer);
++}
++
++PresealedAudioReceiveTap* ToTap(jlong j_pointer) {
++  return reinterpret_cast<PresealedAudioReceiveTap*>(j_pointer);
++}
++
++ScopedJavaLocalRef<jlongArray> ToJavaLongArray(
++    JNIEnv* env,
++    const std::vector<int64_t>& values) {
++  // Adopt takes ownership of the new local reference (the (env, jobject)
++  // constructor is private).
++  ScopedJavaLocalRef<jlongArray> result = ScopedJavaLocalRef<jlongArray>::Adopt(
++      env, env->NewLongArray(static_cast<jsize>(values.size())));
++  if (result.obj() != nullptr && !values.empty()) {
++    env->SetLongArrayRegion(
++        result.obj(), 0, static_cast<jsize>(values.size()),
++        reinterpret_cast<const jlong*>(values.data()));
++  }
++  return result;
++}
++
++// Holds the Java listener of a tap. The tap's callback keeps it alive through a
++// shared pointer, so it stays valid while a frame is being delivered even if
++// the listener is replaced meanwhile. The Java side wraps the app's listener so
++// that no exception can come back from onFrame (an exception here would abort
++// the process in the generated call stub).
++class JavaFrameListener {
++ public:
++  JavaFrameListener(JNIEnv* env, const JavaRef<jobject>& j_listener)
++      : j_listener_(env, j_listener) {}
++
++  void OnFrame(const PresealedAudioReceiveTap::Frame& frame) {
++    JNIEnv* env = AttachCurrentThreadIfNeeded();
++    ScopedJavaLocalRef<jbyteArray> j_payload =
++        ScopedJavaLocalRef<jbyteArray>::Adopt(
++            env, env->NewByteArray(static_cast<jsize>(frame.payload.size())));
++    if (j_payload.obj() == nullptr) {
++      // Out of memory: NewByteArray left an exception pending. Clear it, the
++      // frame is lost, and the next call into Java must not run with it.
++      env->ExceptionClear();
++      return;
++    }
++    if (!frame.payload.empty()) {
++      env->SetByteArrayRegion(
++          j_payload.obj(), 0, static_cast<jsize>(frame.payload.size()),
++          reinterpret_cast<const jbyte*>(frame.payload.data()));
++    }
++    Java_FrameListener_onFrame(
++        env, j_listener_, j_payload, static_cast<jlong>(frame.ssrc),
++        static_cast<jlong>(frame.rtp_timestamp),
++        frame.sequence_number.has_value()
++            ? static_cast<jint>(*frame.sequence_number)
++            : -1,
++        frame.receive_time_ms.has_value()
++            ? static_cast<jlong>(*frame.receive_time_ms)
++            : -1);
++  }
++
++ private:
++  const ScopedJavaGlobalRef<jobject> j_listener_;
++};
++
++}  // namespace
++
++// ---------------------------------------------------------------------------
++// PresealedAudioSendRelay
++// ---------------------------------------------------------------------------
++
++static jlong JNI_PresealedAudioSendRelay_Create(JNIEnv* jni) {
++  // The Java object owns this reference and releases it in dispose().
++  return jlongFromPointer(make_ref_counted<PresealedAudioSendRelay>().release());
++}
++
++static void JNI_PresealedAudioSendRelay_Configure(JNIEnv* jni,
++                                                  jlong j_relay,
++                                                  jint j_ssrc,
++                                                  jint j_payload_type) {
++  ToRelay(j_relay)->Configure(static_cast<uint32_t>(j_ssrc),
++                              static_cast<uint8_t>(j_payload_type));
++}
++
++static void JNI_PresealedAudioSendRelay_SetPaused(JNIEnv* jni,
++                                                  jlong j_relay,
++                                                  jboolean j_paused) {
++  ToRelay(j_relay)->SetPaused(j_paused);
++}
++
++static jint JNI_PresealedAudioSendRelay_Push(
++    JNIEnv* jni,
++    jlong j_relay,
++    const JavaParamRef<jbyteArray>& j_frame) {
++  const std::vector<int8_t> frame = JavaToNativeByteArray(jni, j_frame);
++  return static_cast<jint>(ToRelay(j_relay)->Push(std::span<const uint8_t>(
++      reinterpret_cast<const uint8_t*>(frame.data()), frame.size())));
++}
++
++static ScopedJavaLocalRef<jlongArray> JNI_PresealedAudioSendRelay_GetCounters(
++    JNIEnv* jni,
++    jlong j_relay) {
++  const PresealedAudioSendRelay::Counters c = ToRelay(j_relay)->GetCounters();
++  return ToJavaLongArray(
++      jni, {static_cast<int64_t>(c.encoder_frames_dropped),
++            static_cast<int64_t>(c.injected),
++            static_cast<int64_t>(c.dropped_paused),
++            static_cast<int64_t>(c.dropped_length),
++            static_cast<int64_t>(c.dropped_trailer),
++            static_cast<int64_t>(c.dropped_key_index),
++            static_cast<int64_t>(c.dropped_ssrc),
++            static_cast<int64_t>(c.dropped_counter),
++            static_cast<int64_t>(c.dropped_timestamp),
++            static_cast<int64_t>(c.dropped_not_configured),
++            static_cast<int64_t>(c.dropped_no_sink)});
++}
++
++static jlong JNI_PresealedAudioSendRelay_GetFrameTransformer(JNIEnv* jni,
++                                                             jlong j_relay) {
++  return jlongFromPointer(
++      static_cast<FrameTransformerInterface*>(ToRelay(j_relay)));
++}
++
++// ---------------------------------------------------------------------------
++// PresealedAudioReceiveTap
++// ---------------------------------------------------------------------------
++
++static jlong JNI_PresealedAudioReceiveTap_Create(JNIEnv* jni) {
++  // The Java object owns this reference and releases it in dispose().
++  return jlongFromPointer(make_ref_counted<PresealedAudioReceiveTap>().release());
++}
++
++static void JNI_PresealedAudioReceiveTap_SetFrameListener(
++    JNIEnv* jni,
++    jlong j_tap,
++    const JavaParamRef<jobject>& j_listener) {
++  if (j_listener.is_null()) {
++    ToTap(j_tap)->SetFrameCallback(nullptr);
++    return;
++  }
++  auto listener = std::make_shared<JavaFrameListener>(jni, j_listener);
++  ToTap(j_tap)->SetFrameCallback(
++      [listener](const PresealedAudioReceiveTap::Frame& frame) {
++        listener->OnFrame(frame);
++      });
++}
++
++static ScopedJavaLocalRef<jlongArray> JNI_PresealedAudioReceiveTap_GetCounters(
++    JNIEnv* jni,
++    jlong j_tap) {
++  const PresealedAudioReceiveTap::Counters c = ToTap(j_tap)->GetCounters();
++  return ToJavaLongArray(jni, {static_cast<int64_t>(c.delivered),
++                               static_cast<int64_t>(c.dropped_no_callback),
++                               static_cast<int64_t>(c.dropped_not_audio)});
++}
++
++static jlong JNI_PresealedAudioReceiveTap_GetFrameTransformer(JNIEnv* jni,
++                                                              jlong j_tap) {
++  return jlongFromPointer(static_cast<FrameTransformerInterface*>(ToTap(j_tap)));
++}
++
++}  // namespace jni
++}  // namespace webrtc
+diff --git a/sdk/objc/api/peerconnection/RTCPresealedAudioRelay+Private.h b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay+Private.h
+new file mode 100644
+index 0000000..9154504
+--- /dev/null
++++ b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay+Private.h
+@@ -0,0 +1,30 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree.
++ */
++
++#import "RTCPresealedAudioRelay.h"
++
++#include "api/crypto/presealed_audio_relay.h"
++#include "api/scoped_refptr.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++@interface RTC_OBJC_TYPE (RTCPresealedAudioSendRelay)
++()
++
++    @property(nonatomic, readonly) webrtc::scoped_refptr<webrtc::PresealedAudioSendRelay> nativeRelay;
++
++@end
++
++@interface RTC_OBJC_TYPE (RTCPresealedAudioReceiveTap)
++()
++
++    @property(nonatomic, readonly) webrtc::scoped_refptr<webrtc::PresealedAudioReceiveTap> nativeTap;
++
++@end
++
++NS_ASSUME_NONNULL_END
+diff --git a/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.h b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.h
+new file mode 100644
+index 0000000..39afdab
+--- /dev/null
++++ b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.h
+@@ -0,0 +1,114 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree.
++ */
++
++#import <Foundation/Foundation.h>
++
++#import "RTCMacros.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++@class RTC_OBJC_TYPE(RTCRtpSender);
++@class RTC_OBJC_TYPE(RTCRtpReceiver);
++@class RTC_OBJC_TYPE(RTCPeerConnectionFactory);
++
++/** The result of -[RTCPresealedAudioSendRelay pushFrame:]. The values never change. */
++typedef NS_ENUM(NSInteger, RTC_OBJC_TYPE(RTCPresealedAudioPushResult)) {
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultInjected) = 0,
++  /** Dropped: the relay is paused. Checked before everything else. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultPaused) = 1,
++  /** Dropped: the frame is not exactly 270 bytes. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultLength) = 2,
++  /** Dropped: byte 268 is not 0x0C. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultTrailer) = 3,
++  /** Dropped: byte 269 is 16 or more. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultKeyIndex) = 4,
++  /** Dropped: IV word 1 is not the configured SSRC. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultSsrc) = 5,
++  /** Dropped: the counter is not above that of the last injected frame. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultCounter) = 6,
++  /** Dropped: the RTP timestamp did not advance by a positive multiple of 2880. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultTimestamp) = 7,
++  /** Dropped: -configureWithSsrc:payloadType: has not been called. */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultNotConfigured) = 8,
++  /** Dropped: the send stream does not exist (yet). */
++  RTC_OBJC_TYPE(RTCPresealedAudioPushResultNoSink) = 9,
++};
++
++/**
++ * A frame transformer for an audio RTCRtpSender that carries already-sealed encoded audio frames
++ * produced elsewhere as the payload of the sender's own RTP stream, without opening them. Every
++ * frame that comes from the local audio encoder is dropped (fail closed). See the Android class
++ * org.webrtc.PresealedAudioSendRelay for the frame layout and the checks. Install it once on a
++ * sender, and never install another transformer on the same sender while the relay is installed:
++ * the stack only checks that in debug builds, and in a release build a replaced transformer would
++ * leave the relay pushing into a stream that no longer exists. Inert until installed.
++ */
++RTC_OBJC_EXPORT
++@interface RTC_OBJC_TYPE (RTCPresealedAudioSendRelay) : NSObject
++
++- (instancetype)init NS_DESIGNATED_INITIALIZER;
++
++/**
++ * Installs the relay on `sender`, on the factory's signaling thread. Do it when the sender is
++ * created, before the first offer is set. Returns NO if the sender has no native object.
++ */
++- (BOOL)installOnRtpSender:(RTC_OBJC_TYPE(RTCRtpSender) *)sender
++                   factory:(RTC_OBJC_TYPE(RTCPeerConnectionFactory) *)factory;
++
++/** Sets the SSRC of the send stream and the payload type its packets carry. */
++- (void)configureWithSsrc:(uint32_t)ssrc payloadType:(uint8_t)payloadType;
++
++/** While paused, every pushed frame is dropped before any other check, with no state change. */
++- (void)setPaused:(BOOL)paused;
++
++/** Hands one frame to the send stream. Any thread. The drop, if any, is counted and logged. */
++- (RTC_OBJC_TYPE(RTCPresealedAudioPushResult))pushFrame:(NSData *)frame;
++
++/**
++ * Counters, in this order: frames dropped from the local encoder, frames injected, and the pushed
++ * frames dropped by paused, length, trailer, key index, ssrc, counter, timestamp, not configured
++ * and no stream.
++ */
++- (NSArray<NSNumber *> *)counters;
++
++@end
++
++/**
++ * Called on the thread that receives the stream's packets (a network/worker thread of the stack,
++ * not the main thread), which it blocks: copy what is needed and hand the frame off quickly.
++ */
++typedef void (^RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler))(NSData *payload,
++                                                            uint32_t ssrc,
++                                                            uint32_t rtpTimestamp,
++                                                            int32_t sequenceNumber,
++                                                            int64_t receiveTimeMs);
++
++/**
++ * A frame transformer for an audio RTCRtpReceiver that hands every received frame, as the sender
++ * sealed it, to `handler` and gives the audio decoder nothing. `sequenceNumber` and
++ * `receiveTimeMs` are -1 when unknown. Install it once on a receiver, and never install another
++ * transformer on the same receiver while the tap is installed. The handler is cleared when the tap
++ * object is deallocated. Inert until installed.
++ */
++RTC_OBJC_EXPORT
++@interface RTC_OBJC_TYPE (RTCPresealedAudioReceiveTap) : NSObject
++
++- (instancetype)init NS_DESIGNATED_INITIALIZER;
++
++/** Frames that arrive while there is no handler are dropped. */
++@property(atomic, copy, nullable) RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler) handler;
++
++/** Installs the tap on `receiver`. Returns NO if the receiver has no native object. */
++- (BOOL)installOnRtpReceiver:(RTC_OBJC_TYPE(RTCRtpReceiver) *)receiver;
++
++/** Counters, in this order: delivered, dropped without a handler, dropped as not audio. */
++- (NSArray<NSNumber *> *)counters;
++
++@end
++
++NS_ASSUME_NONNULL_END
+diff --git a/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.mm b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.mm
+new file mode 100644
+index 0000000..287df72
+--- /dev/null
++++ b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.mm
+@@ -0,0 +1,142 @@
++/*
++ *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree.
++ */
++
++#import "RTCPresealedAudioRelay+Private.h"
++
++#import "RTCPeerConnectionFactory+Private.h"
++#import "RTCRtpReceiver+Private.h"
++#import "RTCRtpSender+Private.h"
++
++#include <cstdint>
++#include <memory>
++#include <span>
++
++#include "api/make_ref_counted.h"
++#include "api/rtp_receiver_interface.h"
++#include "api/rtp_sender_interface.h"
++
++@implementation RTC_OBJC_TYPE (RTCPresealedAudioSendRelay) {
++  webrtc::scoped_refptr<webrtc::PresealedAudioSendRelay> _relay;
++}
++
++- (instancetype)init {
++  self = [super init];
++  if (self) {
++    _relay = webrtc::make_ref_counted<webrtc::PresealedAudioSendRelay>();
++  }
++  return self;
++}
++
++- (webrtc::scoped_refptr<webrtc::PresealedAudioSendRelay>)nativeRelay {
++  return _relay;
++}
++
++- (BOOL)installOnRtpSender:(RTC_OBJC_TYPE(RTCRtpSender) *)sender
++                   factory:(RTC_OBJC_TYPE(RTCPeerConnectionFactory) *)factory {
++  webrtc::scoped_refptr<webrtc::RtpSenderInterface> nativeRtpSender = sender.nativeRtpSender;
++  if (nativeRtpSender == nullptr || _relay == nullptr) return NO;
++  webrtc::scoped_refptr<webrtc::PresealedAudioSendRelay> relay = _relay;
++  factory.signalingThread->BlockingCall([nativeRtpSender, relay] {
++    // Must be called on the signaling thread.
++    nativeRtpSender->SetFrameTransformer(relay);
++  });
++  return YES;
++}
++
++- (void)configureWithSsrc:(uint32_t)ssrc payloadType:(uint8_t)payloadType {
++  _relay->Configure(ssrc, payloadType);
++}
++
++- (void)setPaused:(BOOL)paused {
++  _relay->SetPaused(paused != NO);
++}
++
++- (RTC_OBJC_TYPE(RTCPresealedAudioPushResult))pushFrame:(NSData *)frame {
++  const auto *bytes = reinterpret_cast<const uint8_t *>(frame.bytes);
++  const auto result = _relay->Push(std::span<const uint8_t>(bytes, frame.length));
++  return static_cast<RTC_OBJC_TYPE(RTCPresealedAudioPushResult)>(result);
++}
++
++- (NSArray<NSNumber *> *)counters {
++  const webrtc::PresealedAudioSendRelay::Counters c = _relay->GetCounters();
++  return @[
++    @(c.encoder_frames_dropped), @(c.injected), @(c.dropped_paused), @(c.dropped_length),
++    @(c.dropped_trailer), @(c.dropped_key_index), @(c.dropped_ssrc), @(c.dropped_counter),
++    @(c.dropped_timestamp), @(c.dropped_not_configured), @(c.dropped_no_sink)
++  ];
++}
++
++@end
++
++@implementation RTC_OBJC_TYPE (RTCPresealedAudioReceiveTap) {
++  webrtc::scoped_refptr<webrtc::PresealedAudioReceiveTap> _tap;
++  RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler) _handler;
++}
++
++- (instancetype)init {
++  self = [super init];
++  if (self) {
++    _tap = webrtc::make_ref_counted<webrtc::PresealedAudioReceiveTap>();
++  }
++  return self;
++}
++
++- (webrtc::scoped_refptr<webrtc::PresealedAudioReceiveTap>)nativeTap {
++  return _tap;
++}
++
++- (void)dealloc {
++  // The stack may keep the tap alive after this object is gone: it must not call a handler of
++  // an object that no longer exists.
++  if (_tap != nullptr) {
++    _tap->SetFrameCallback(nullptr);
++  }
++}
++
++- (RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler))handler {
++  @synchronized(self) {
++    return _handler;
++  }
++}
++
++- (void)setHandler:(RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler))handler {
++  RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler) copied = [handler copy];
++  @synchronized(self) {
++    _handler = copied;
++  }
++  if (copied == nil) {
++    _tap->SetFrameCallback(nullptr);
++    return;
++  }
++  _tap->SetFrameCallback([copied](const webrtc::PresealedAudioReceiveTap::Frame &frame) {
++    @autoreleasepool {
++      NSData *payload = [NSData dataWithBytes:frame.payload.data() length:frame.payload.size()];
++      copied(payload,
++             frame.ssrc,
++             frame.rtp_timestamp,
++             frame.sequence_number.has_value() ? static_cast<int32_t>(*frame.sequence_number) : -1,
++             frame.receive_time_ms.has_value() ? *frame.receive_time_ms : -1);
++    }
++  });
++}
++
++- (BOOL)installOnRtpReceiver:(RTC_OBJC_TYPE(RTCRtpReceiver) *)receiver {
++  webrtc::scoped_refptr<webrtc::RtpReceiverInterface> nativeRtpReceiver = receiver.nativeRtpReceiver;
++  if (nativeRtpReceiver == nullptr || _tap == nullptr) return NO;
++  // Does not need to be called on the signaling thread, as its implementation already switches to
++  // the worker thread internally.
++  nativeRtpReceiver->SetFrameTransformer(_tap);
++  return YES;
++}
++
++- (NSArray<NSNumber *> *)counters {
++  const webrtc::PresealedAudioReceiveTap::Counters c = _tap->GetCounters();
++  return @[ @(c.delivered), @(c.dropped_no_callback), @(c.dropped_not_audio) ];
++}
++
++@end

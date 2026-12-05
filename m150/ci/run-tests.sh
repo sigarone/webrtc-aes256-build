@@ -111,6 +111,13 @@ T18_FILTER="*TestVp8Impl*:*TestVp9Impl*"
 # T19 (video_tests): the receive-side RTP handling, incl. the
 # sequence number recovery. modules_unittests (T13) also runs TestRtpFrameReferenceFinder.
 T19_FILTER="*RtpVideoStreamReceiver2*"
+# T20 (P17, P18): the pre-sealed audio relay and tap, and strict frame protection
+# at the FrameCryptor (rtc_unittests). T21: the channel tests (audio_engine_tests:
+# encoder frames never reach the transport, a pushed frame reaches it with its
+# timestamp/SSRC/payload type, a frame before StartSend is dropped, the tap gets
+# the frame fields, strict frame protection on the channels). Both configs.
+T20_FILTER="PresealedAudioSendRelay.*:PresealedAudioReceiveTap.*:PresealedAudioInterop.*:StrictFrameProtection.*"
+T21_FILTER="ChannelSendTest.Presealed*:ChannelSendTest.*StrictFrameProtection*:ChannelReceiveTest.Presealed*:ChannelReceiveTest.*StrictFrameProtection*"
 
 any=0
 dead=0
@@ -128,7 +135,8 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
             "T11:rtc_unittests:$T11_FILTER" "T12:modules_unittests:$T12_FILTER" \
             "T13:modules_unittests:$T13_FILTER" "T14:rtc_unittests:$T14_FILTER" \
             "T15:peerconnection_unittests:$T15_FILTER" "T16:dcsctp_unittests:$T16_FILTER" \
-            "T17:common_video_unittests:$T17_FILTER" "T18:modules_tests:$T18_FILTER"             "T19:video_tests:$T19_FILTER"; do
+            "T17:common_video_unittests:$T17_FILTER" "T18:modules_tests:$T18_FILTER"             "T19:video_tests:$T19_FILTER" \
+            "T20:rtc_unittests:$T20_FILTER" "T21:audio_engine_tests:$T21_FILTER"; do
   name=${spec%%:*}
   rest=${spec#*:}
   bin=${rest%%:*}
@@ -145,7 +153,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
     echo "::notice::$name: strict-transport negative tests, compiled out of the switchable config - run in the strict config only"
     continue
   fi
-  if { [ "$name" = T16 ] || [ "$name" = T17 ] || [ "$name" = T18 ] || [ "$name" = T19 ]; } && [ ! -e "$OUT/$bin$EXE" ]; then
+  if { [ "$name" = T16 ] || [ "$name" = T17 ] || [ "$name" = T18 ] || [ "$name" = T19 ] || [ "$name" = T21 ]; } && [ ! -e "$OUT/$bin$EXE" ]; then
     echo "::notice::$name: $bin is not built in this job - skipped"
     continue
   fi
@@ -153,7 +161,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
   # Minimum number of tests a filter must select. T6/T11 are ours: if a guard
   # (#if) ever drops most of them the remaining few must not keep the job green.
   min=1
-  case "$name" in T6) min=13 ;; T11) min=14 ;; T12) min=4 ;; T18) min=20 ;; esac
+  case "$name" in T6) min=13 ;; T11) min=14 ;; T12) min=4 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
   if [ "${n:-0}" -lt "$min" ]; then
     echo "::error::$name: filter '$filt' selects ${n:-0} test(s) in $bin, expected at least $min - the check would silently pass"
     exit 1

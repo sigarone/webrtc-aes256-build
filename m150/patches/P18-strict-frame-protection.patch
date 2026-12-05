@@ -1,0 +1,780 @@
+Strict frame protection (P18): a runtime flag, default off, that closes two
+windows in which frames pass unprotected, in the style of P8.
+
+`qaudion::SetStrictFrameProtection(bool)` / `StrictFrameProtection()`
+(rtc_base/qaudion_tuning.{h,cc}; Android
+`PeerConnectionFactory.setQaudionStrictFrameProtection(boolean)`, ObjC
+`+[RTCPeerConnectionFactory setQaudionStrictFrameProtection:]`). Clearable,
+bumps `TuningGeneration()` only on change, shown in `BuildInfo()` as
+`strict_frames=0|1`. While it is on:
+- `FrameCryptorTransformer` drops a frame instead of passing it on unchanged
+  while the cryptor is disabled, in both directions (encryptFrame, decryptFrame).
+  Today a cryptor that was created and not yet enabled forwards frames in clear.
+- an audio send channel with no frame transformer and no frame encryptor
+  attached drops the encoded frame instead of sending it, and an audio receive
+  channel with no frame transformer and no frame decryptor attached drops the
+  packet instead of playing it (after statistics, RTCP and NACK saw it). This
+  closes the window between the creation of an audio stream and the attachment
+  of its transformer.
+The flag is the app's declaration that every audio stream of the process is end
+to end protected. Drops are counted (`NoteStrictFrameDrop`, per kind) and
+logged for the first one and every thousandth.
+
+Default off: nothing changes until an app opts in.
+
+Tests: api/crypto/strict_frame_protection_unittest.cc (flag semantics, disabled
+sender and receiver cryptors pass with the flag off and drop with it on, an
+enabled cryptor still seals and opens), audio/channel_send_unittest.cc and
+audio/channel_receive_unittest.cc (no-transformer streams drop with the flag on
+and behave as before with it off; a stream with a transformer is unaffected).
+
+Order: after P17 (m150/series).
+
+Touches: rtc_base/qaudion_tuning.{h,cc}, api/crypto/frame_crypto_transformer.cc,
+api/crypto/BUILD.gn, api/crypto/strict_frame_protection_unittest.cc (new),
+audio/channel_send.cc, audio/channel_receive.cc, audio/BUILD.gn,
+audio/channel_send_unittest.cc, audio/channel_receive_unittest.cc,
+sdk/android/api/org/webrtc/PeerConnectionFactory.java,
+sdk/android/src/jni/pc/peer_connection_factory.cc,
+sdk/objc/api/peerconnection/RTCPeerConnectionFactory.{h,mm}.
+
+diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
+index 364a8e5..640d417 100644
+--- a/api/crypto/BUILD.gn
++++ b/api/crypto/BUILD.gn
+@@ -123,6 +123,7 @@ if (rtc_include_tests) {
+       "h264_pps_id_unittest.cc",
+       "presealed_audio_relay_unittest.cc",
+       "sif_payload_unittest.cc",
++      "strict_frame_protection_unittest.cc",
+     ]
+     deps = [
+       ":crypto",
+diff --git a/api/crypto/frame_crypto_transformer.cc b/api/crypto/frame_crypto_transformer.cc
+index 959d6de..05f35e9 100644
+--- a/api/crypto/frame_crypto_transformer.cc
++++ b/api/crypto/frame_crypto_transformer.cc
+@@ -678,6 +678,17 @@ void FrameCryptorTransformer::encryptFrame(
+     return;
+   }
+   if (!enabled_cryption) {
++    // Q-Audion P18: with strict frame protection on, a disabled cryptor is a
++    // closed gate, not a pass-through (rtc_base/qaudion_tuning.h).
++    if (qaudion::StrictFrameProtection()) {
++      const uint64_t drops = qaudion::NoteStrictFrameDrop(
++          qaudion::StrictFrameDrop::kCryptorSend);
++      if (drops == 1 || drops % 1000 == 0) {
++        RTC_LOG(LS_WARNING) << "Q-AUDION strict-frames drop cryptor=tx disabled count="
++                            << drops;
++      }
++      return;
++    }
+     sink_callback->OnTransformedFrame(std::move(frame));
+     return;
+   }
+@@ -859,6 +870,17 @@ void FrameCryptorTransformer::decryptFrame(
+     return;
+   }
+   if (!enabled_cryption) {
++    // Q-Audion P18: with strict frame protection on, a disabled cryptor is a
++    // closed gate, not a pass-through (rtc_base/qaudion_tuning.h).
++    if (qaudion::StrictFrameProtection()) {
++      const uint64_t drops = qaudion::NoteStrictFrameDrop(
++          qaudion::StrictFrameDrop::kCryptorReceive);
++      if (drops == 1 || drops % 1000 == 0) {
++        RTC_LOG(LS_WARNING) << "Q-AUDION strict-frames drop cryptor=rx disabled count="
++                            << drops;
++      }
++      return;
++    }
+     sink_callback->OnTransformedFrame(std::move(frame));
+     return;
+   }
+diff --git a/api/crypto/strict_frame_protection_unittest.cc b/api/crypto/strict_frame_protection_unittest.cc
+new file mode 100644
+index 0000000..5dd1b72
+--- /dev/null
++++ b/api/crypto/strict_frame_protection_unittest.cc
+@@ -0,0 +1,238 @@
++/*
++ *  Tests of strict frame protection at the FrameCryptor (M150 hardening,
++ *  patch P18): with the flag on a disabled cryptor drops frames instead of
++ *  passing them on, in both directions; with the flag off (the default) it
++ *  passes them on unchanged, as before.
++ *
++ *  The audio channels are tested in audio/channel_send_unittest.cc and
++ *  audio/channel_receive_unittest.cc.
++ */
++
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <span>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "api/crypto/frame_crypto_transformer.h"
++#include "api/frame_transformer_interface.h"
++#include "api/make_ref_counted.h"
++#include "api/scoped_refptr.h"
++#include "api/test/mock_transformable_audio_frame.h"
++#include "rtc_base/qaudion_tuning.h"
++#include "rtc_base/thread.h"
++#include "test/gtest.h"
++
++namespace webrtc {
++namespace {
++
++using FrameDirection = TransformableFrameInterface::Direction;
++
++// Turns the flag on for one test and back off at the end, whatever happens.
++class ScopedStrictFrames {
++ public:
++  explicit ScopedStrictFrames(bool enabled) {
++    qaudion::SetStrictFrameProtection(enabled);
++  }
++  ~ScopedStrictFrames() { qaudion::SetStrictFrameProtection(false); }
++};
++
++class CollectingSink : public TransformedFrameCallback {
++ public:
++  void OnTransformedFrame(
++      std::unique_ptr<TransformableFrameInterface> frame) override {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::span<const uint8_t> data = frame->GetData();
++    frames_.emplace_back(data.begin(), data.end());
++    cv_.notify_all();
++  }
++  // Frames that must arrive are awaited: the decryption of a received frame
++  // can finish after the signaling thread has run a later task.
++  bool WaitForCount(size_t count, int timeout_ms = 15000) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&] { return frames_.size() >= count; });
++  }
++  size_t Count() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return frames_.size();
++  }
++  std::vector<uint8_t> Frame(size_t i) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return frames_.at(i);
++  }
++
++ private:
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  std::vector<std::vector<uint8_t>> frames_;
++};
++
++class TestAudioFrame : public MockTransformableAudioFrame {
++ public:
++  TestAudioFrame(std::vector<uint8_t> data, FrameDirection direction)
++      : data_(std::move(data)), direction_(direction) {}
++  std::span<const uint8_t> GetData() const override { return data_; }
++  void SetData(std::span<const uint8_t> data) override {
++    data_.assign(data.begin(), data.end());
++  }
++  uint32_t GetSsrc() const override { return 4242; }
++  uint32_t GetTimestamp() const override { return 160000; }
++  FrameDirection GetDirection() const override { return direction_; }
++
++ private:
++  std::vector<uint8_t> data_;
++  FrameDirection direction_;
++};
++
++std::vector<uint8_t> Packet() {
++  std::vector<uint8_t> packet(240);
++  for (size_t i = 0; i < packet.size(); ++i) {
++    packet[i] = static_cast<uint8_t>(i * 13 + 5);
++  }
++  packet[0] = 0x78;
++  return packet;
++}
++
++// Waits until the drop counter of `kind` has reached `target`.
++bool WaitForDrops(qaudion::StrictFrameDrop kind,
++                  uint64_t target,
++                  int timeout_ms = 15000) {
++  const auto deadline = std::chrono::steady_clock::now() +
++                        std::chrono::milliseconds(timeout_ms);
++  while (qaudion::StrictFrameDropCount(kind) < target) {
++    if (std::chrono::steady_clock::now() > deadline) {
++      return false;
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++  return true;
++}
++
++struct CryptorFixture {
++  explicit CryptorFixture(FrameDirection direction) : direction(direction) {
++    signaling = Thread::Create();
++    signaling->SetName("strict-frames", nullptr);
++    signaling->Start();
++    KeyProviderOptions options;
++    options.shared_key = false;
++    options.key_derivation_algorithm = KeyDerivationAlgorithm::kHKDF;
++    provider = make_ref_counted<DefaultKeyProviderImpl>(options);
++    provider->SetKey("participant", 0, std::vector<uint8_t>(32, 0x42));
++    cryptor = scoped_refptr<FrameCryptorTransformer>(new FrameCryptorTransformer(
++        signaling.get(), "participant",
++        FrameCryptorTransformer::MediaType::kAudioFrame,
++        FrameCryptorTransformer::Algorithm::kAesGcm, provider));
++    cryptor->SetKeyIndex(0);
++    sink = make_ref_counted<CollectingSink>();
++    FrameTransformerInterface* iface = cryptor.get();
++    iface->RegisterTransformedFrameCallback(sink);
++  }
++  ~CryptorFixture() { signaling->Stop(); }
++
++  // Feeds one frame. The cryptor handles it on a thread of its own, so the
++  // caller waits for the effect: a frame at the sink, or a counted drop.
++  void Feed(const std::vector<uint8_t>& data) {
++    FrameTransformerInterface* iface = cryptor.get();
++    iface->Transform(std::make_unique<TestAudioFrame>(data, direction));
++  }
++
++  FrameDirection direction;
++  std::unique_ptr<Thread> signaling;
++  scoped_refptr<DefaultKeyProviderImpl> provider;
++  scoped_refptr<FrameCryptorTransformer> cryptor;
++  scoped_refptr<CollectingSink> sink;
++};
++
++TEST(StrictFrameProtection, IsOffByDefaultAndClearable) {
++  EXPECT_FALSE(qaudion::StrictFrameProtection());
++  const uint32_t generation = qaudion::TuningGeneration();
++  qaudion::SetStrictFrameProtection();
++  EXPECT_TRUE(qaudion::StrictFrameProtection());
++  EXPECT_NE(qaudion::TuningGeneration(), generation);
++  const uint32_t after_set = qaudion::TuningGeneration();
++  qaudion::SetStrictFrameProtection(true);  // no change, no bump
++  EXPECT_EQ(qaudion::TuningGeneration(), after_set);
++  qaudion::SetStrictFrameProtection(false);
++  EXPECT_FALSE(qaudion::StrictFrameProtection());
++  EXPECT_NE(qaudion::BuildInfo().find(" strict_frames=0"), std::string::npos);
++  qaudion::SetStrictFrameProtection(true);
++  EXPECT_NE(qaudion::BuildInfo().find(" strict_frames=1"), std::string::npos);
++  qaudion::SetStrictFrameProtection(false);
++}
++
++TEST(StrictFrameProtection, DisabledSenderCryptorPassesFramesWhileTheFlagIsOff) {
++  ScopedStrictFrames flag(false);
++  CryptorFixture f(FrameDirection::kSender);
++  ASSERT_FALSE(f.cryptor->enabled());
++  const std::vector<uint8_t> packet = Packet();
++  f.Feed(packet);
++  ASSERT_TRUE(f.sink->WaitForCount(1));
++  EXPECT_EQ(f.sink->Frame(0), packet);  // in clear, as before
++}
++
++TEST(StrictFrameProtection, DisabledSenderCryptorDropsFramesWhileTheFlagIsOn) {
++  ScopedStrictFrames flag(true);
++  CryptorFixture f(FrameDirection::kSender);
++  ASSERT_FALSE(f.cryptor->enabled());
++  const uint64_t before =
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorSend);
++  f.Feed(Packet());
++  f.Feed(Packet());
++  ASSERT_TRUE(WaitForDrops(qaudion::StrictFrameDrop::kCryptorSend, before + 2));
++  EXPECT_EQ(f.sink->Count(), 0u);
++  EXPECT_EQ(
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorSend),
++      before + 2);
++}
++
++TEST(StrictFrameProtection, DisabledReceiverCryptorPassesFramesWhileTheFlagIsOff) {
++  ScopedStrictFrames flag(false);
++  CryptorFixture f(FrameDirection::kReceiver);
++  const std::vector<uint8_t> packet = Packet();
++  f.Feed(packet);
++  ASSERT_TRUE(f.sink->WaitForCount(1));
++  EXPECT_EQ(f.sink->Frame(0), packet);
++}
++
++TEST(StrictFrameProtection, DisabledReceiverCryptorDropsFramesWhileTheFlagIsOn) {
++  ScopedStrictFrames flag(true);
++  CryptorFixture f(FrameDirection::kReceiver);
++  const uint64_t before =
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorReceive);
++  f.Feed(Packet());
++  ASSERT_TRUE(
++      WaitForDrops(qaudion::StrictFrameDrop::kCryptorReceive, before + 1));
++  EXPECT_EQ(f.sink->Count(), 0u);
++  EXPECT_EQ(
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorReceive),
++      before + 1);
++}
++
++TEST(StrictFrameProtection, AnEnabledCryptorStillSealsAndOpensWhileTheFlagIsOn) {
++  ScopedStrictFrames flag(true);
++  CryptorFixture tx(FrameDirection::kSender);
++  tx.cryptor->SetEnabled(true);
++  const std::vector<uint8_t> packet = Packet();
++  tx.Feed(packet);
++  ASSERT_TRUE(tx.sink->WaitForCount(1));
++  const std::vector<uint8_t> sealed = tx.sink->Frame(0);
++  // header + ciphertext + 16-byte tag + 12-byte IV + 2-byte trailer.
++  EXPECT_EQ(sealed.size(), packet.size() + 30);
++  EXPECT_EQ(sealed[0], packet[0]);
++
++  CryptorFixture rx(FrameDirection::kReceiver);
++  rx.cryptor->SetEnabled(true);
++  rx.Feed(sealed);
++  ASSERT_TRUE(rx.sink->WaitForCount(1));
++  EXPECT_EQ(rx.sink->Frame(0), packet);
++}
++
++}  // namespace
++}  // namespace webrtc
+diff --git a/audio/BUILD.gn b/audio/BUILD.gn
+index 722e5bd..258e3da 100644
+--- a/audio/BUILD.gn
++++ b/audio/BUILD.gn
+@@ -104,6 +104,7 @@ rtc_library("audio") {
+     "../rtc_base:gtest_prod",
+     "../rtc_base:logging",
+     "../rtc_base:macromagic",
++    "../rtc_base:qaudion_tuning",
+     "../rtc_base:race_checker",
+     "../rtc_base:rate_limiter",
+     "../rtc_base:rtc_event",
+@@ -229,6 +230,7 @@ if (rtc_include_tests) {
+       "../modules/rtp_rtcp:mock_rtp_rtcp",
+       "../modules/rtp_rtcp:rtp_rtcp_format",
+       "../rtc_base:logging",
++      "../rtc_base:qaudion_tuning",
+       "../rtc_base:task_queue_for_test",
+       "../rtc_base:threading",
+       "../rtc_base:timeutils",
+@@ -273,6 +275,7 @@ if (rtc_include_tests) {
+       "../modules/rtp_rtcp:ntp_time_util",
+       "../modules/rtp_rtcp:rtp_rtcp_format",
+       "../rtc_base:logging",
++      "../rtc_base:qaudion_tuning",
+       "../rtc_base:stringutils",
+       "../system_wrappers",
+       "../test:mock_transport",
+diff --git a/audio/channel_receive.cc b/audio/channel_receive.cc
+index b072a47..f535adf 100644
+--- a/audio/channel_receive.cc
++++ b/audio/channel_receive.cc
+@@ -75,6 +75,7 @@
+ #include "rtc_base/buffer.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
++#include "rtc_base/qaudion_tuning.h"
+ #include "rtc_base/numerics/safe_conversions.h"
+ #include "rtc_base/numerics/sequence_number_unwrapper.h"
+ #include "rtc_base/race_checker.h"
+@@ -777,6 +778,22 @@ void ChannelReceive::ReceivePacket(const uint8_t* packet,
+     payload_data_length = 0;
+   }
+ 
++  // Q-Audion P18: no frame transformer (and no frame decryptor) is attached to
++  // this stream. With strict frame protection on, the frame is not played
++  // (rtc_base/qaudion_tuning.h). Statistics, RTCP and NACK have already seen
++  // the packet.
++  if (frame_transformer_delegate_ == nullptr && frame_decryptor_ == nullptr &&
++      qaudion::StrictFrameProtection()) {
++    const uint64_t drops =
++        qaudion::NoteStrictFrameDrop(qaudion::StrictFrameDrop::kChannelReceive);
++    if (drops == 1 || drops % 1000 == 0) {
++      RTC_LOG(LS_WARNING)
++          << "Q-AUDION strict-frames drop channel=rx no_transformer count="
++          << drops;
++    }
++    return;
++  }
++
+   std::span<const uint8_t> payload_data(payload, payload_data_length);
+   if (frame_transformer_delegate_) {
+     // Asynchronously transform the received payload. After the payload is
+diff --git a/audio/channel_receive_unittest.cc b/audio/channel_receive_unittest.cc
+index ca5017f..b832aca 100644
+--- a/audio/channel_receive_unittest.cc
++++ b/audio/channel_receive_unittest.cc
+@@ -41,6 +41,7 @@
+ #include "modules/rtp_rtcp/source/rtcp_packet/sender_report.h"
+ #include "modules/rtp_rtcp/source/rtp_packet_received.h"
+ #include "rtc_base/logging.h"
++#include "rtc_base/qaudion_tuning.h"
+ #include "rtc_base/string_encode.h"
+ #include "system_wrappers/include/ntp_time.h"
+ #include "test/gmock.h"
+@@ -336,6 +337,56 @@ TEST_F(ChannelReceiveTest, PresealedTapGetsTheReceivedFrame) {
+   EXPECT_EQ(tap->GetCounters().delivered, 1u);
+ }
+ 
++// P18: strict frame protection on the receive stream. A stream without a frame
++// transformer plays nothing while it is on, and passes the packet on as before
++// while it is off; a stream with a transformer hands the packet to it either
++// way.
++class ScopedStrictFrames {
++ public:
++  ScopedStrictFrames() { qaudion::SetStrictFrameProtection(true); }
++  ~ScopedStrictFrames() { qaudion::SetStrictFrameProtection(false); }
++};
++
++TEST_F(ChannelReceiveTest, StrictFrameProtectionDropsPacketsWithoutATransformer) {
++  ScopedStrictFrames flag;
++  auto channel = CreateTestChannelReceive();
++  channel->StartPlayout();
++  const uint64_t before =
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelReceive);
++  channel->OnRtpPacket(CreateRtpPacket());
++  EXPECT_EQ(
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelReceive),
++      before + 1);
++}
++
++TEST_F(ChannelReceiveTest, WithoutStrictFrameProtectionNoPacketIsDropped) {
++  auto channel = CreateTestChannelReceive();
++  channel->StartPlayout();
++  const uint64_t before =
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelReceive);
++  channel->OnRtpPacket(CreateRtpPacket());
++  EXPECT_EQ(
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelReceive),
++      before);
++}
++
++TEST_F(ChannelReceiveTest, StrictFrameProtectionHandsPacketsToATransformer) {
++  ScopedStrictFrames flag;
++  auto channel = CreateTestChannelReceive();
++  scoped_refptr<MockFrameTransformer> mock_frame_transformer =
++      make_ref_counted<MockFrameTransformer>();
++  EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback);
++  channel->SetDepacketizerToDecoderFrameTransformer(mock_frame_transformer);
++  channel->StartPlayout();
++  const uint64_t before =
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelReceive);
++  EXPECT_CALL(*mock_frame_transformer, Transform);
++  channel->OnRtpPacket(CreateRtpPacket());
++  EXPECT_EQ(
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelReceive),
++      before);
++}
++
+ }  // namespace
+ }  // namespace voe
+ }  // namespace webrtc
+diff --git a/audio/channel_send.cc b/audio/channel_send.cc
+index 591b769..5b60ece 100644
+--- a/audio/channel_send.cc
++++ b/audio/channel_send.cc
+@@ -64,6 +64,7 @@
+ #include "rtc_base/checks.h"
+ #include "rtc_base/event.h"
+ #include "rtc_base/logging.h"
++#include "rtc_base/qaudion_tuning.h"
+ #include "rtc_base/race_checker.h"
+ #include "rtc_base/rate_limiter.h"
+ #include "rtc_base/strings/string_builder.h"
+@@ -410,6 +411,19 @@ int32_t ChannelSend::SendData(AudioFrameType frameType,
+        payload = std::move(payload), absolute_capture_timestamp_ms,
+        csrcs = std::move(csrcs), audio_level_dbov] {
+         RTC_DCHECK_RUN_ON(worker_thread_);
++        // Q-Audion P18: no frame transformer (and no frame encryptor) is
++        // attached to this stream. With strict frame protection on, the
++        // frame is not sent (rtc_base/qaudion_tuning.h).
++        if (frame_encryptor_ == nullptr && qaudion::StrictFrameProtection()) {
++          const uint64_t drops = qaudion::NoteStrictFrameDrop(
++              qaudion::StrictFrameDrop::kChannelSend);
++          if (drops == 1 || drops % 1000 == 0) {
++            RTC_LOG(LS_WARNING)
++                << "Q-AUDION strict-frames drop channel=tx no_transformer count="
++                << drops;
++          }
++          return;
++        }
+         SendRtpAudio(frameType, payloadType, rtp_timestamp, payload,
+                      absolute_capture_timestamp_ms, csrcs, audio_level_dbov);
+       }));
+diff --git a/audio/channel_send_unittest.cc b/audio/channel_send_unittest.cc
+index b6983f0..fe88a03 100644
+--- a/audio/channel_send_unittest.cc
++++ b/audio/channel_send_unittest.cc
+@@ -45,6 +45,7 @@
+ #include "call/rtp_transport_controller_send.h"
+ #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
+ #include "modules/rtp_rtcp/source/rtp_packet_received.h"
++#include "rtc_base/qaudion_tuning.h"
+ #include "test/create_test_environment.h"
+ #include "test/create_test_field_trials.h"
+ #include "test/gmock.h"
+@@ -648,6 +649,81 @@ TEST_F(ChannelSendTest, PresealedFramePushedBeforeStartSendIsDropped) {
+   EXPECT_EQ(sent[0].payload, late);
+ }
+ 
++// P18: strict frame protection on the send stream. Off by default, and a
++// stream without a frame transformer sends as before.
++class ScopedStrictFrames {
++ public:
++  ScopedStrictFrames() { qaudion::SetStrictFrameProtection(true); }
++  ~ScopedStrictFrames() { qaudion::SetStrictFrameProtection(false); }
++};
++
++TEST_F(ChannelSendTest, StrictFrameProtectionDropsEncoderFramesWithoutATransformer) {
++  ScopedStrictFrames flag;
++  const uint64_t before =
++      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kChannelSend);
++  channel_->StartSend();
++  int sent_packets = 0;
++  auto send_rtp = [&](std::span<const uint8_t> /* data */,
++                      const PacketOptions& /* options */) {
++    ++sent_packets;
++    return true;
++  };
++  EXPECT_CALL(transport_, SendRtp).WillRepeatedly(send_rtp);
++  // Two frames of input make the encoder produce one packet.
++  ProcessNextFrame();
++  ProcessNextFrame();
++  EXPECT_THAT(
++      WaitUntil(
++          [&] {
++            return qaudion::StrictFrameDropCount(
++                qaudion::StrictFrameDrop::kChannelSend);
++          },
++          Eq(before + 1)),
++      IsRtcOk());
++  EXPECT_EQ(sent_packets, 0);
++}
++
++TEST_F(ChannelSendTest, WithoutStrictFrameProtectionAStreamWithoutATransformerSends) {
++  channel_->StartSend();
++  int sent_packets = 0;
++  auto send_rtp = [&](std::span<const uint8_t> /* data */,
++                      const PacketOptions& /* options */) {
++    ++sent_packets;
++    return true;
++  };
++  EXPECT_CALL(transport_, SendRtp).WillRepeatedly(send_rtp);
++  ProcessNextFrame();
++  ProcessNextFrame();
++  EXPECT_THAT(WaitUntil([&] { return sent_packets; }, Eq(1)), IsRtcOk());
++}
++
++TEST_F(ChannelSendTest, StrictFrameProtectionStillSendsThroughATransformer) {
++  ScopedStrictFrames flag;
++  scoped_refptr<MockFrameTransformer> mock_frame_transformer =
++      make_ref_counted<MockFrameTransformer>();
++  channel_->SetEncoderToPacketizerFrameTransformer(mock_frame_transformer);
++  scoped_refptr<TransformedFrameCallback> callback;
++  EXPECT_CALL(*mock_frame_transformer, RegisterTransformedFrameCallback)
++      .WillOnce(SaveArg<0>(&callback));
++  EXPECT_CALL(*mock_frame_transformer, UnregisterTransformedFrameCallback);
++  EXPECT_CALL(*mock_frame_transformer, Transform)
++      .WillRepeatedly([&](std::unique_ptr<TransformableFrameInterface> frame) {
++        callback->OnTransformedFrame(std::move(frame));
++      });
++
++  int sent_packets = 0;
++  auto send_rtp = [&](std::span<const uint8_t> /* data */,
++                      const PacketOptions& /* options */) {
++    ++sent_packets;
++    return true;
++  };
++  EXPECT_CALL(transport_, SendRtp).WillRepeatedly(send_rtp);
++  channel_->StartSend();
++  ProcessNextFrame();
++  ProcessNextFrame();
++  EXPECT_THAT(WaitUntil([&] { return sent_packets; }, Eq(1)), IsRtcOk());
++}
++
+ }  // namespace
+ }  // namespace voe
+ }  // namespace webrtc
+diff --git a/rtc_base/qaudion_tuning.cc b/rtc_base/qaudion_tuning.cc
+index 0c88f85..d7fdde1 100644
+--- a/rtc_base/qaudion_tuning.cc
++++ b/rtc_base/qaudion_tuning.cc
+@@ -4,7 +4,9 @@
+  */
+ #include "rtc_base/qaudion_tuning.h"
+ 
++#include <array>
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
+ #include <string>
+ 
+@@ -27,6 +29,8 @@ std::atomic<int> g_transport_level{0};
+ #endif
+ std::atomic<bool> g_require_pqc{false};
+ std::atomic<bool> g_magic_bypass_disabled{false};
++std::atomic<bool> g_strict_frame_protection{false};
++std::array<std::atomic<uint64_t>, 4> g_strict_drops{};
+ std::atomic<uint32_t> g_generation{0};
+ 
+ void Bump() {
+@@ -100,6 +104,28 @@ bool RequireDtlsPqc() {
+   return g_require_pqc.load(std::memory_order_acquire);
+ }
+ 
++void SetStrictFrameProtection(bool enabled) {
++  if (g_strict_frame_protection.exchange(enabled, std::memory_order_acq_rel) !=
++      enabled) {
++    Bump();
++  }
++}
++
++bool StrictFrameProtection() {
++  return g_strict_frame_protection.load(std::memory_order_acquire);
++}
++
++uint64_t NoteStrictFrameDrop(StrictFrameDrop kind) {
++  return g_strict_drops[static_cast<size_t>(kind)].fetch_add(
++             1, std::memory_order_relaxed) +
++         1;
++}
++
++uint64_t StrictFrameDropCount(StrictFrameDrop kind) {
++  return g_strict_drops[static_cast<size_t>(kind)].load(
++      std::memory_order_relaxed);
++}
++
+ void RaiseTransportLevel(int level) {
+ #if !QAUDION_TRANSPORT_STRICT
+   if (level < 0 || level > 3) {
+@@ -160,6 +186,7 @@ std::string BuildInfo() {
+ #endif
+   info += " level=" + std::to_string(TransportLevel());
+   info += " pqc_required=" + std::string(RequireDtlsPqc() ? "1" : "0");
++  info += " strict_frames=" + std::string(StrictFrameProtection() ? "1" : "0");
+   info +=
+       " magic_bypass_disabled=" +
+       std::string(MagicBytesBypassAllowed() ? "0" : "1");
+diff --git a/rtc_base/qaudion_tuning.h b/rtc_base/qaudion_tuning.h
+index 8f6886a..401ce49 100644
+--- a/rtc_base/qaudion_tuning.h
++++ b/rtc_base/qaudion_tuning.h
+@@ -103,6 +103,41 @@ int OpusEncoderMaxPlaybackRate();
+ void SetRequireDtlsPqc(bool required = true);
+ bool RequireDtlsPqc();
+ 
++// ---------------------------------------------------------------------------
++// Strict frame protection (P18). Off by default, so nothing changes until the
++// app opts in; clearable, like the DTLS PQC requirement. While it is on:
++//  - a FrameCryptorTransformer that is disabled (setEnabled(false), the state
++//    it is created in and the state the apps leave it in until a key exists)
++//    DROPS every frame instead of passing it on unchanged, in both
++//    directions;
++//  - an audio send channel that has no frame transformer and no frame
++//    encryptor attached drops every encoded frame instead of sending it, and
++//    an audio receive channel that has no frame transformer and no frame
++//    decryptor attached drops every received frame instead of playing it.
++//    This closes the window between the creation of an audio stream and the
++//    attachment of its cryptor, in which frames would go out or come in
++//    unprotected.
++// The flag is the app's declaration that every audio stream of the process is
++// end to end protected; a stream the app means to leave unprotected must not
++// run while it is on. Read per frame; bumps TuningGeneration() only when the
++// stored value changes. SetStrictFrameProtection() with no argument means
++// true.
++void SetStrictFrameProtection(bool enabled = true);
++bool StrictFrameProtection();
++
++// Where a frame was dropped by strict frame protection.
++enum class StrictFrameDrop : int {
++  kCryptorSend = 0,
++  kCryptorReceive = 1,
++  kChannelSend = 2,
++  kChannelReceive = 3,
++};
++
++// Counts one drop and returns the new count of that kind (callers log the
++// first one and every thousandth). Lock-free.
++uint64_t NoteStrictFrameDrop(StrictFrameDrop kind);
++uint64_t StrictFrameDropCount(StrictFrameDrop kind);
++
+ // ---------------------------------------------------------------------------
+ // Transport hardening level, 0..3 (see the M150 plan's P7 table). Raise-only
+ // and a no-op in QAUDION_TRANSPORT_STRICT builds, where TransportLevel()
+diff --git a/sdk/android/api/org/webrtc/PeerConnectionFactory.java b/sdk/android/api/org/webrtc/PeerConnectionFactory.java
+index 8e26d47..efdb8b5 100644
+--- a/sdk/android/api/org/webrtc/PeerConnectionFactory.java
++++ b/sdk/android/api/org/webrtc/PeerConnectionFactory.java
+@@ -715,6 +715,16 @@ public class PeerConnectionFactory {
+     nativeSetQaudionRequireDtlsPqcValue(required);
+   }
+ 
++  /**
++   * Strict frame protection (P18), off by default. While on, a disabled FrameCryptor drops frames
++   * instead of passing them on, and an audio stream that has no frame transformer attached yet
++   * sends and plays nothing. Call it with true when every audio stream of the process is end to
++   * end protected; clearable.
++   */
++  public static void setQaudionStrictFrameProtection(boolean enabled) {
++    nativeSetQaudionStrictFrameProtection(enabled);
++  }
++
+   /** Same as setQaudionRequireDtlsPqc(true). Kept for one release. */
+   public static void setQaudionRequireDtlsPqc() {
+     setQaudionRequireDtlsPqc(true);
+@@ -746,6 +756,7 @@ public class PeerConnectionFactory {
+   private static native void nativeSetQaudionOpusMinPacketLossPercent(int percent);
+   private static native void nativeSetQaudionOpusEncoderMaxPlaybackRate(int hz);
+   private static native void nativeSetQaudionRequireDtlsPqcValue(boolean required);
++  private static native void nativeSetQaudionStrictFrameProtection(boolean enabled);
+   private static native void nativeRaiseQaudionTransportLevel(int level);
+   private static native void nativeSetQaudionDisableMagicBytesBypass();
+   private static native String nativeGetQaudionBuildInfo();
+diff --git a/sdk/android/src/jni/pc/peer_connection_factory.cc b/sdk/android/src/jni/pc/peer_connection_factory.cc
+index c14098d..6faaf30 100644
+--- a/sdk/android/src/jni/pc/peer_connection_factory.cc
++++ b/sdk/android/src/jni/pc/peer_connection_factory.cc
+@@ -264,6 +264,12 @@ static void JNI_PeerConnectionFactory_SetQaudionRequireDtlsPqcValue(
+   qaudion::SetRequireDtlsPqc(required);
+ }
+ 
++static void JNI_PeerConnectionFactory_SetQaudionStrictFrameProtection(
++    JNIEnv* jni,
++    jboolean enabled) {
++  qaudion::SetStrictFrameProtection(enabled);
++}
++
+ static void JNI_PeerConnectionFactory_RaiseQaudionTransportLevel(
+     JNIEnv* jni,
+     jint level) {
+diff --git a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h
+index 64f42a7..9d2a283 100644
+--- a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h
++++ b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h
+@@ -188,6 +188,14 @@ RTC_OBJC_EXPORT
+  */
+ + (void)setQaudionRequireDtlsPqc:(BOOL)required;
+ 
++/**
++ * Strict frame protection (P18), off by default. While on, a disabled RTCFrameCryptor drops frames
++ * instead of passing them on, and an audio stream that has no frame transformer attached yet sends
++ * and plays nothing. Call it with YES when every audio stream of the process is end to end
++ * protected; clearable.
++ */
+++ (void)setQaudionStrictFrameProtection:(BOOL)enabled;
++
+ /** Same as setQaudionRequireDtlsPqc:YES. Kept for one release. */
+ + (void)setQaudionRequireDtlsPqc;
+ 
+diff --git a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm
+index a3d5b3c..94a96ff 100644
+--- a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm
++++ b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm
+@@ -587,6 +587,10 @@ static int QaudionClampNSInteger(NSInteger value, NSInteger lo, NSInteger hi) {
+   webrtc::qaudion::SetRequireDtlsPqc(required != NO);
+ }
+ 
+++ (void)setQaudionStrictFrameProtection:(BOOL)enabled {
++  webrtc::qaudion::SetStrictFrameProtection(enabled != NO);
++}
++
+ + (void)setQaudionRequireDtlsPqc {
+   [self setQaudionRequireDtlsPqc:YES];
+ }
