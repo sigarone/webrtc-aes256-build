@@ -20,7 +20,7 @@ remain the rollback path.
 
 ```
 m150/series                 <- SOURCE-PATCH author's apply order (does not exist yet)
-m150/patches/P1..P15-*.patch <- SOURCE-PATCH author's patches (P12 = frame anti-replay window, P13 = Opus band ceiling, P14 = privacy-sensitive call capture, P15 = clearable DTLS PQC requirement, P16 = no key length log, P17 = pre-sealed encoded audio relay and receive tap, P18 = strict frame protection flag, default off)
+m150/patches/P1..P18-*.patch <- SOURCE-PATCH author's patches (P12 = frame anti-replay window, P13 = Opus band ceiling, P14 = privacy-sensitive call capture, P15 = clearable DTLS PQC requirement, P16 = no key length log, P17 = pre-sealed encoded audio relay and receive tap, P18 = strict frame protection flag, default off)
 m150/apply-series.sh        <- reads series and applies it
 m150/fetch-opus-dnn-weights.sh
 m150/gates.sh                <- G1-G9, see webrtc-plan.md §2.5

@@ -26,7 +26,8 @@ write one. With recording off there is no encoder frame to rewrite either.
   that passes is created with RTP timestamp = IV word 2 and handed to the send
   stream; frames pushed before the stream sends are dropped by the stack.
   `SetPaused()` drops every push before any check and without state change.
-  Drops are counted and logged at a limited rate and never end anything. Departure
+  Drops are counted and logged at a limited rate (separately for encoder drops and
+  push drops) and never end anything; push(null) counts as a drop. Departure
   pacing is not implemented (TODO in the header).
 - `PresealedAudioReceiveTap`, a FrameTransformerInterface for an audio
   RtpReceiver: every received frame goes to an app callback with payload, SSRC,
@@ -44,6 +45,12 @@ write one. With recording off there is no encoder frame to rewrite either.
   transport, a pushed frame reaches it with timestamp, SSRC, payload type and
   payload, a frame pushed before StartSend is dropped);
   audio/channel_receive_unittest.cc (tap gets the frame fields).
+
+Install each class once on a sender / receiver and never put another
+transformer on the same sender / receiver while it is installed (documented in
+the Java and ObjC APIs). The tap callback runs on a network/worker thread and
+must hand frames off quickly; the Android wrapper catches and logs an exception
+of the app listener, the ObjC tap clears its handler on dealloc.
 
 Inert until an app installs the classes, like P13. Order: after P16
 (m150/series). No U-* patch touches any file of this one.
@@ -108,10 +115,10 @@ index e574701..364a8e5 100644
        "../../modules/rtp_rtcp:rtp_video_header",
 diff --git a/api/crypto/presealed_audio_relay.cc b/api/crypto/presealed_audio_relay.cc
 new file mode 100644
-index 0000000..ebe2ee3
+index 0000000..7002ead
 --- /dev/null
 +++ b/api/crypto/presealed_audio_relay.cc
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,317 @@
 +/*
 + *  Pre-sealed encoded audio relay (M150 hardening, patch P17). See the header
 + *  for the contract.
@@ -232,17 +239,18 @@ index 0000000..ebe2ee3
 +  // stream, whatever the app does with its audio device.
 +  MutexLock lock(&mutex_);
 +  ++counters_.encoder_frames_dropped;
-+  if (ShouldLogLocked(TimeMillis())) {
++  if (ShouldLogLocked(TimeMillis(), &last_encoder_log_ms_)) {
 +    RTC_LOG(LS_WARNING) << "Q-AUDION presealed-relay drop encoder_frames="
 +                        << counters_.encoder_frames_dropped;
 +  }
 +}
 +
-+bool PresealedAudioSendRelay::ShouldLogLocked(int64_t now_ms) {
-+  if (last_log_ms_ >= 0 && now_ms - last_log_ms_ < kLogIntervalMs) {
++bool PresealedAudioSendRelay::ShouldLogLocked(int64_t now_ms,
++                                             int64_t* last_ms) {
++  if (*last_ms >= 0 && now_ms - *last_ms < kLogIntervalMs) {
 +    return false;
 +  }
-+  last_log_ms_ = now_ms;
++  *last_ms = now_ms;
 +  return true;
 +}
 +
@@ -289,7 +297,7 @@ index 0000000..ebe2ee3
 +    return result;
 +  }
 +  CountDropLocked(result);
-+  if (ShouldLogLocked(TimeMillis())) {
++  if (ShouldLogLocked(TimeMillis(), &last_push_log_ms_)) {
 +    RTC_LOG(LS_WARNING) << "Q-AUDION presealed-relay drop reason="
 +                        << ResultName(result)
 +                        << " size=" << static_cast<int>(frame.size());
@@ -430,10 +438,10 @@ index 0000000..ebe2ee3
 +}  // namespace webrtc
 diff --git a/api/crypto/presealed_audio_relay.h b/api/crypto/presealed_audio_relay.h
 new file mode 100644
-index 0000000..5253c3e
+index 0000000..c995453
 --- /dev/null
 +++ b/api/crypto/presealed_audio_relay.h
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,232 @@
 +/*
 + *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
 + *
@@ -574,9 +582,9 @@ index 0000000..5253c3e
 +
 +  Counters GetCounters() const;
 +
-+  // TODO(experiment E2): optional departure shaping toward a constant 60 ms
-+  // (release frame k at t0 + k*P + L instead of on arrival). Not implemented:
-+  // frames leave on arrival.
++  // TODO: optional departure shaping toward a constant 60 ms (release frame k
++  // at t0 + k*P + L instead of on arrival). Not implemented: frames leave on
++  // arrival.
 +
 +  // FrameTransformerInterface.
 +  // Every frame that comes from the local encoder is dropped and counted.
@@ -599,7 +607,8 @@ index 0000000..5253c3e
 +  PushResult PushLocked(std::span<const uint8_t> frame)
 +      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 +  void CountDropLocked(PushResult result) RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-+  bool ShouldLogLocked(int64_t now_ms) RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
++  bool ShouldLogLocked(int64_t now_ms, int64_t* last_ms)
++      RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 +
 +  mutable Mutex mutex_;
 +  scoped_refptr<TransformedFrameCallback> callback_ RTC_GUARDED_BY(mutex_);
@@ -609,7 +618,8 @@ index 0000000..5253c3e
 +  bool paused_ RTC_GUARDED_BY(mutex_) = false;
 +  std::map<uint32_t, SsrcState> states_ RTC_GUARDED_BY(mutex_);
 +  Counters counters_ RTC_GUARDED_BY(mutex_);
-+  int64_t last_log_ms_ RTC_GUARDED_BY(mutex_) = -1;
++  int64_t last_encoder_log_ms_ RTC_GUARDED_BY(mutex_) = -1;
++  int64_t last_push_log_ms_ RTC_GUARDED_BY(mutex_) = -1;
 +};
 +
 +class RTC_EXPORT PresealedAudioReceiveTap : public FrameTransformerInterface {
@@ -1785,10 +1795,10 @@ index e87d3a3..02bfd9c 100644
        "api/org/webrtc/RTCStatsReport.java",
 diff --git a/sdk/android/api/org/webrtc/PresealedAudioReceiveTap.java b/sdk/android/api/org/webrtc/PresealedAudioReceiveTap.java
 new file mode 100644
-index 0000000..b7524c2
+index 0000000..7293f37
 --- /dev/null
 +++ b/sdk/android/api/org/webrtc/PresealedAudioReceiveTap.java
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,119 @@
 +/*
 + *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
 + *
@@ -1810,10 +1820,21 @@ index 0000000..b7524c2
 + * statistics, RTCP and NACK are updated by the stack before the frame reaches the tap, so the
 + * sender still gets real loss reports. The tap does no cryptography and holds no key.
 + *
++ * <p>Install the tap once on a receiver, and never install another transformer on the same receiver
++ * while the tap is installed.
++ *
++ * <p>The listener runs on the thread that receives the stream's packets (a network/worker thread of
++ * the stack), not on the main thread, and it blocks that thread: copy what it needs and hand the
++ * frame off to another thread quickly. An exception it throws is caught and logged (the first one
++ * and every thousandth), never propagated.
++ *
 + * <p>The tap is inert until installed. Dispose it after the receiver is gone.
 + */
 +public class PresealedAudioReceiveTap implements FrameTransformer {
-+  /** Receives the frames. Called on the thread that receives the stream's packets; return fast. */
++  /**
++   * Receives the frames. Called on the thread that receives the stream's packets, which it blocks:
++   * return fast and hand the frame off. Must not throw.
++   */
 +  public interface FrameListener {
 +    /**
 +     * @param payload the RTP payload, a copy owned by the callee.
@@ -1828,6 +1849,32 @@ index 0000000..b7524c2
 +        long receiveTimeMs);
 +  }
 +
++  private static final String TAG = "PresealedAudioReceiveTap";
++
++  // Keeps an exception of the app's listener away from native code, where it would abort the
++  // process.
++  private static final class GuardedListener implements FrameListener {
++    private final FrameListener listener;
++    private long failures;
++
++    GuardedListener(FrameListener listener) {
++      this.listener = listener;
++    }
++
++    @Override
++    public void onFrame(
++        byte[] payload, long ssrc, long rtpTimestamp, int sequenceNumber, long receiveTimeMs) {
++      try {
++        listener.onFrame(payload, ssrc, rtpTimestamp, sequenceNumber, receiveTimeMs);
++      } catch (Throwable t) {
++        failures++;
++        if (failures == 1 || failures % 1000 == 0) {
++          Logging.e(TAG, "frame listener threw, count=" + failures, t);
++        }
++      }
++    }
++  }
++
 +  private long nativeTap;
 +
 +  public PresealedAudioReceiveTap() {
@@ -1837,7 +1884,7 @@ index 0000000..b7524c2
 +  /** Sets the listener, or clears it with null. Frames that arrive without one are dropped. */
 +  public void setFrameListener(@Nullable FrameListener listener) {
 +    checkExists();
-+    nativeSetFrameListener(nativeTap, listener);
++    nativeSetFrameListener(nativeTap, listener == null ? null : new GuardedListener(listener));
 +  }
 +
 +  /** Counters, in this order: frames delivered, dropped without a listener, dropped as not audio. */
@@ -1873,10 +1920,10 @@ index 0000000..b7524c2
 +}
 diff --git a/sdk/android/api/org/webrtc/PresealedAudioSendRelay.java b/sdk/android/api/org/webrtc/PresealedAudioSendRelay.java
 new file mode 100644
-index 0000000..b61d31e
+index 0000000..7b8e032
 --- /dev/null
 +++ b/sdk/android/api/org/webrtc/PresealedAudioSendRelay.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,124 @@
 +/*
 + *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
 + *
@@ -1901,6 +1948,10 @@ index 0000000..b61d31e
 + * <p>A frame is exactly 270 bytes: 256 sealed bytes, a 12-byte IV (BE32 SSRC, BE32 RTP timestamp,
 + * BE32 timestamp minus counter), the byte 0x0C and a key index below 16. push() never reads the
 + * sealed bytes.
++ *
++ * <p>Install the relay once on a sender, and never install another transformer on the same sender
++ * while the relay is installed: the stack only checks that in debug builds, and in a release build
++ * a replaced transformer would leave the relay pushing into a stream that no longer exists.
 + *
 + * <p>The relay is inert until installed. Dispose it after the sender is gone.
 + */
@@ -1957,10 +2008,8 @@ index 0000000..b61d31e
 +   */
 +  public int push(byte[] frame) {
 +    checkExists();
-+    if (frame == null) {
-+      return PUSH_LENGTH;
-+    }
-+    return nativePush(nativeRelay, frame);
++    // A null frame is an empty one: dropped and counted like any other wrong length.
++    return nativePush(nativeRelay, frame == null ? new byte[0] : frame);
 +  }
 +
 +  /**
@@ -2001,10 +2050,10 @@ index 0000000..b61d31e
 +}
 diff --git a/sdk/android/src/jni/pc/presealed_audio_relay.cc b/sdk/android/src/jni/pc/presealed_audio_relay.cc
 new file mode 100644
-index 0000000..21dd260
+index 0000000..b8821cd
 --- /dev/null
 +++ b/sdk/android/src/jni/pc/presealed_audio_relay.cc
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,191 @@
 +/*
 + *  JNI glue of the pre-sealed encoded audio relay (M150 hardening, patch P17):
 + *  org.webrtc.PresealedAudioSendRelay and org.webrtc.PresealedAudioReceiveTap.
@@ -2045,7 +2094,9 @@ index 0000000..21dd260
 +ScopedJavaLocalRef<jlongArray> ToJavaLongArray(
 +    JNIEnv* env,
 +    const std::vector<int64_t>& values) {
-+  ScopedJavaLocalRef<jlongArray> result(
++  // Adopt takes ownership of the new local reference (the (env, jobject)
++  // constructor is private).
++  ScopedJavaLocalRef<jlongArray> result = ScopedJavaLocalRef<jlongArray>::Adopt(
 +      env, env->NewLongArray(static_cast<jsize>(values.size())));
 +  if (result.obj() != nullptr && !values.empty()) {
 +    env->SetLongArrayRegion(
@@ -2057,7 +2108,9 @@ index 0000000..21dd260
 +
 +// Holds the Java listener of a tap. The tap's callback keeps it alive through a
 +// shared pointer, so it stays valid while a frame is being delivered even if
-+// the listener is replaced meanwhile.
++// the listener is replaced meanwhile. The Java side wraps the app's listener so
++// that no exception can come back from onFrame (an exception here would abort
++// the process in the generated call stub).
 +class JavaFrameListener {
 + public:
 +  JavaFrameListener(JNIEnv* env, const JavaRef<jobject>& j_listener)
@@ -2065,9 +2118,13 @@ index 0000000..21dd260
 +
 +  void OnFrame(const PresealedAudioReceiveTap::Frame& frame) {
 +    JNIEnv* env = AttachCurrentThreadIfNeeded();
-+    ScopedJavaLocalRef<jbyteArray> j_payload(
-+        env, env->NewByteArray(static_cast<jsize>(frame.payload.size())));
++    ScopedJavaLocalRef<jbyteArray> j_payload =
++        ScopedJavaLocalRef<jbyteArray>::Adopt(
++            env, env->NewByteArray(static_cast<jsize>(frame.payload.size())));
 +    if (j_payload.obj() == nullptr) {
++      // Out of memory: NewByteArray left an exception pending. Clear it, the
++      // frame is lost, and the next call into Java must not run with it.
++      env->ExceptionClear();
 +      return;
 +    }
 +    if (!frame.payload.empty()) {
@@ -2226,10 +2283,10 @@ index 0000000..9154504
 +NS_ASSUME_NONNULL_END
 diff --git a/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.h b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.h
 new file mode 100644
-index 0000000..78ee8d0
+index 0000000..39afdab
 --- /dev/null
 +++ b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,114 @@
 +/*
 + *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
 + *
@@ -2275,7 +2332,10 @@ index 0000000..78ee8d0
 + * A frame transformer for an audio RTCRtpSender that carries already-sealed encoded audio frames
 + * produced elsewhere as the payload of the sender's own RTP stream, without opening them. Every
 + * frame that comes from the local audio encoder is dropped (fail closed). See the Android class
-+ * org.webrtc.PresealedAudioSendRelay for the frame layout and the checks. Inert until installed.
++ * org.webrtc.PresealedAudioSendRelay for the frame layout and the checks. Install it once on a
++ * sender, and never install another transformer on the same sender while the relay is installed:
++ * the stack only checks that in debug builds, and in a release build a replaced transformer would
++ * leave the relay pushing into a stream that no longer exists. Inert until installed.
 + */
 +RTC_OBJC_EXPORT
 +@interface RTC_OBJC_TYPE (RTCPresealedAudioSendRelay) : NSObject
@@ -2307,7 +2367,10 @@ index 0000000..78ee8d0
 +
 +@end
 +
-+/** Called on the thread that receives the stream's packets. Return fast. */
++/**
++ * Called on the thread that receives the stream's packets (a network/worker thread of the stack,
++ * not the main thread), which it blocks: copy what is needed and hand the frame off quickly.
++ */
 +typedef void (^RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler))(NSData *payload,
 +                                                            uint32_t ssrc,
 +                                                            uint32_t rtpTimestamp,
@@ -2317,7 +2380,9 @@ index 0000000..78ee8d0
 +/**
 + * A frame transformer for an audio RTCRtpReceiver that hands every received frame, as the sender
 + * sealed it, to `handler` and gives the audio decoder nothing. `sequenceNumber` and
-+ * `receiveTimeMs` are -1 when unknown. Inert until installed.
++ * `receiveTimeMs` are -1 when unknown. Install it once on a receiver, and never install another
++ * transformer on the same receiver while the tap is installed. The handler is cleared when the tap
++ * object is deallocated. Inert until installed.
 + */
 +RTC_OBJC_EXPORT
 +@interface RTC_OBJC_TYPE (RTCPresealedAudioReceiveTap) : NSObject
@@ -2338,10 +2403,10 @@ index 0000000..78ee8d0
 +NS_ASSUME_NONNULL_END
 diff --git a/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.mm b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.mm
 new file mode 100644
-index 0000000..b5be3d3
+index 0000000..287df72
 --- /dev/null
 +++ b/sdk/objc/api/peerconnection/RTCPresealedAudioRelay.mm
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,142 @@
 +/*
 + *  Pre-sealed encoded audio relay (M150 hardening, patch P17).
 + *
@@ -2432,6 +2497,14 @@ index 0000000..b5be3d3
 +
 +- (webrtc::scoped_refptr<webrtc::PresealedAudioReceiveTap>)nativeTap {
 +  return _tap;
++}
++
++- (void)dealloc {
++  // The stack may keep the tap alive after this object is gone: it must not call a handler of
++  // an object that no longer exists.
++  if (_tap != nullptr) {
++    _tap->SetFrameCallback(nullptr);
++  }
 +}
 +
 +- (RTC_OBJC_TYPE(RTCPresealedAudioFrameHandler))handler {
