@@ -92,10 +92,10 @@ index 959d6de..05f35e9 100644
    }
 diff --git a/api/crypto/strict_frame_protection_unittest.cc b/api/crypto/strict_frame_protection_unittest.cc
 new file mode 100644
-index 0000000..cf2f3b2
+index 0000000..7d1905d
 --- /dev/null
 +++ b/api/crypto/strict_frame_protection_unittest.cc
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,219 @@
 +/*
 + *  Tests of strict frame protection at the FrameCryptor (M150 hardening,
 + *  patch P18): with the flag on a disabled cryptor drops frames instead of
@@ -147,6 +147,14 @@ index 0000000..cf2f3b2
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    std::span<const uint8_t> data = frame->GetData();
 +    frames_.emplace_back(data.begin(), data.end());
++    cv_.notify_all();
++  }
++  // Frames that must arrive are awaited: the decryption of a received frame
++  // can finish after the signaling thread has run a later task.
++  bool WaitForCount(size_t count, int timeout_ms = 15000) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
++                        [&] { return frames_.size() >= count; });
 +  }
 +  size_t Count() {
 +    std::lock_guard<std::mutex> lock(mutex_);
@@ -159,6 +167,7 @@ index 0000000..cf2f3b2
 +
 + private:
 +  std::mutex mutex_;
++  std::condition_variable cv_;
 +  std::vector<std::vector<uint8_t>> frames_;
 +};
 +
@@ -246,7 +255,7 @@ index 0000000..cf2f3b2
 +  ASSERT_FALSE(f.cryptor->enabled());
 +  const std::vector<uint8_t> packet = Packet();
 +  f.Feed(packet);
-+  ASSERT_EQ(f.sink->Count(), 1u);
++  ASSERT_TRUE(f.sink->WaitForCount(1));
 +  EXPECT_EQ(f.sink->Frame(0), packet);  // in clear, as before
 +}
 +
@@ -269,7 +278,7 @@ index 0000000..cf2f3b2
 +  CryptorFixture f(FrameDirection::kReceiver);
 +  const std::vector<uint8_t> packet = Packet();
 +  f.Feed(packet);
-+  ASSERT_EQ(f.sink->Count(), 1u);
++  ASSERT_TRUE(f.sink->WaitForCount(1));
 +  EXPECT_EQ(f.sink->Frame(0), packet);
 +}
 +
@@ -291,7 +300,7 @@ index 0000000..cf2f3b2
 +  tx.cryptor->SetEnabled(true);
 +  const std::vector<uint8_t> packet = Packet();
 +  tx.Feed(packet);
-+  ASSERT_EQ(tx.sink->Count(), 1u);
++  ASSERT_TRUE(tx.sink->WaitForCount(1));
 +  const std::vector<uint8_t> sealed = tx.sink->Frame(0);
 +  // header + ciphertext + 16-byte tag + 12-byte IV + 2-byte trailer.
 +  EXPECT_EQ(sealed.size(), packet.size() + 30);
@@ -300,7 +309,7 @@ index 0000000..cf2f3b2
 +  CryptorFixture rx(FrameDirection::kReceiver);
 +  rx.cryptor->SetEnabled(true);
 +  rx.Feed(sealed);
-+  ASSERT_EQ(rx.sink->Count(), 1u);
++  ASSERT_TRUE(rx.sink->WaitForCount(1));
 +  EXPECT_EQ(rx.sink->Frame(0), packet);
 +}
 +
