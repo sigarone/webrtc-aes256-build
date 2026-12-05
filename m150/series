@@ -53,6 +53,8 @@ third_party P4a-opus-dnn-osce-build.patch
 . P15-qaudion-pqc-clearable.patch
 # P16: no log line about frame keys (the fork logs their length).
 . P16-no-key-length-log.patch
+. P17-presealed-audio-relay.patch
+. P18-strict-frame-protection.patch
 #
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The

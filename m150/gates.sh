@@ -157,10 +157,13 @@ gate_ok G2
 # G3 - Q-AUDION self-verification log lines present (dtls, opus-dec, opus-enc,
 # frame-replay). 'Q-AUDION frame-replay' is the P12 receiver anti-replay drop
 # line (api/crypto/frame_crypto_transformer.cc): its presence proves the
-# replay window is compiled into every shipped binary.
+# replay window is compiled into every shipped binary. 'Q-AUDION presealed-relay'
+# (P17, api/crypto/presealed_audio_relay.cc) and 'Q-AUDION strict-frames' (P18,
+# frame cryptor and audio channels) prove the relay/tap and the strict frame
+# protection drop paths are compiled in.
 # ---------------------------------------------------------------------------
 echo "::group::G3: Q-AUDION self-check lines"
-for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay'; do
+for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames'; do
   any_hit "$lit" || gate_fail "G3 (missing self-check line: $lit)"
 done
 echo "::endgroup::"

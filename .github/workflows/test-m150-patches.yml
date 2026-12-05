@@ -164,7 +164,7 @@ jobs:
           # modules_unittests (modules/audio_coding) - security review, stage 3:
           # only rtc_unittests used to be built, so T3-T5 matched zero tests
           # and "passed" without running anything.
-          autoninja -C "out/test-${{ matrix.config }}" rtc_unittests modules_unittests peerconnection_unittests dcsctp_unittests common_video_unittests modules_tests video_tests
+          autoninja -C "out/test-${{ matrix.config }}" rtc_unittests modules_unittests peerconnection_unittests dcsctp_unittests common_video_unittests modules_tests video_tests audio_engine_tests
 
       - name: ccache statistics (${{ matrix.config }})
         if: ${{ always() && env.NO_CCACHE != 'true' }}
