@@ -92,10 +92,10 @@ index 959d6de..05f35e9 100644
    }
 diff --git a/api/crypto/strict_frame_protection_unittest.cc b/api/crypto/strict_frame_protection_unittest.cc
 new file mode 100644
-index 0000000..7d1905d
+index 0000000..5dd1b72
 --- /dev/null
 +++ b/api/crypto/strict_frame_protection_unittest.cc
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,238 @@
 +/*
 + *  Tests of strict frame protection at the FrameCryptor (M150 hardening,
 + *  patch P18): with the flag on a disabled cryptor drops frames instead of
@@ -114,6 +114,7 @@ index 0000000..7d1905d
 +#include <mutex>
 +#include <span>
 +#include <string>
++#include <thread>
 +#include <utility>
 +#include <vector>
 +
@@ -197,6 +198,21 @@ index 0000000..7d1905d
 +  return packet;
 +}
 +
++// Waits until the drop counter of `kind` has reached `target`.
++bool WaitForDrops(qaudion::StrictFrameDrop kind,
++                  uint64_t target,
++                  int timeout_ms = 15000) {
++  const auto deadline = std::chrono::steady_clock::now() +
++                        std::chrono::milliseconds(timeout_ms);
++  while (qaudion::StrictFrameDropCount(kind) < target) {
++    if (std::chrono::steady_clock::now() > deadline) {
++      return false;
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++  return true;
++}
++
 +struct CryptorFixture {
 +  explicit CryptorFixture(FrameDirection direction) : direction(direction) {
 +    signaling = Thread::Create();
@@ -218,11 +234,11 @@ index 0000000..7d1905d
 +  }
 +  ~CryptorFixture() { signaling->Stop(); }
 +
-+  // Feeds one frame and waits until the cryptor has handled it.
++  // Feeds one frame. The cryptor handles it on a thread of its own, so the
++  // caller waits for the effect: a frame at the sink, or a counted drop.
 +  void Feed(const std::vector<uint8_t>& data) {
 +    FrameTransformerInterface* iface = cryptor.get();
 +    iface->Transform(std::make_unique<TestAudioFrame>(data, direction));
-+    signaling->BlockingCall([] {});
 +  }
 +
 +  FrameDirection direction;
@@ -267,6 +283,7 @@ index 0000000..7d1905d
 +      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorSend);
 +  f.Feed(Packet());
 +  f.Feed(Packet());
++  ASSERT_TRUE(WaitForDrops(qaudion::StrictFrameDrop::kCryptorSend, before + 2));
 +  EXPECT_EQ(f.sink->Count(), 0u);
 +  EXPECT_EQ(
 +      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorSend),
@@ -288,6 +305,8 @@ index 0000000..7d1905d
 +  const uint64_t before =
 +      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorReceive);
 +  f.Feed(Packet());
++  ASSERT_TRUE(
++      WaitForDrops(qaudion::StrictFrameDrop::kCryptorReceive, before + 1));
 +  EXPECT_EQ(f.sink->Count(), 0u);
 +  EXPECT_EQ(
 +      qaudion::StrictFrameDropCount(qaudion::StrictFrameDrop::kCryptorReceive),
