@@ -30,6 +30,8 @@ Verified on 2026-12-09:
   linked against the v1.6.1 tree with this directory's `config.h` and the new
   weights.
 
+One local fix: `fetch-opus-source.sh` restores the v1.5.2 SILK bit budget in `src/opus_encoder.c` (the same line as `m150/patches/P4c`; upstream f383ea82 made SILK-only 60 ms CBR packets with FEC worse, PESQ-WB up to -0.8), failing if the line is not found exactly once.
+
 What 1.6 adds that this addon does not use: OSCE-BWE (a blind bandwidth extension
 that only runs after `OPUS_SET_OSCE_BWE(1)`, which nothing here sends) -
 `ENABLE_OSCE_BWE` is not defined. Unlike the phone build (`m150/patches/P4a`,
