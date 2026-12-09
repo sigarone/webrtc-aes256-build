@@ -300,8 +300,11 @@ TEST_F(QaudionOpusLossPolicy, WithThePolicyOffTheFloorAndTheCeilingApply) {
   EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.1f);
   encoder->OnReceivedUplinkPacketLossFraction(0.0f);
   EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.1f);  // the floor holds
-  encoder->OnReceivedUplinkPacketLossFraction(0.5f);
-  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.2f);  // the ceiling holds
+  // The ceiling, on an encoder of its own: the first report initialises the
+  // 10 s smoother, a later one at the same instant would hardly move it.
+  auto other = MakeWireEncoder();
+  other->OnReceivedUplinkPacketLossFraction(0.5f);
+  EXPECT_FLOAT_EQ(other->packet_loss_rate(), 0.2f);  // the ceiling holds
 }
 
 TEST_F(QaudionOpusLossPolicy, TheRuntimeFloorStillWorksWhilePolicyIsOff) {
