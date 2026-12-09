@@ -13,8 +13,8 @@
 # after this file already exists in the repo), cross-checked against:
 #   - qaudion-desktop's own binding.gyp (deep-PLC file list, verbatim)
 #   - m150/patches/P4a-opus-dnn-osce-build.patch (OSCE file list: xiph/opus's
-#     own OSCE_SOURCES minus dnn/bbwenet_data.c: v1.6 has an OSCE-BWE
-#     network, left out here by DISABLE_BBWENET in config.h, like the phones)
+#     own OSCE_SOURCES incl. dnn/bbwenet_data.c: v1.6's OSCE-BWE network,
+#     compiled but never used here, see config.h)
 #   - upstream xiph/opus's OWN build description at the pinned commit
 #     (celt_sources.mk CELT_SOURCES, silk_sources.mk SILK_SOURCES +
 #     SILK_SOURCES_FLOAT, opus_sources.mk OPUS_SOURCES + OPUS_SOURCES_FLOAT,
@@ -186,14 +186,15 @@
         "opus/dnn/pitchdnn_data.c",
         "opus/dnn/plc_data.c",
         # OSCE (LACE / NoLACE) — the addition over the private repo's list.
-        # File list is xiph/opus's own OSCE_SOURCES (lpcnet_sources.mk) minus
-        # dnn/bbwenet_data.c (OSCE-BWE, left out: DISABLE_BBWENET in
-        # config.h — see PINS.md and P4a).
+        # File list is xiph/opus's own OSCE_SOURCES (lpcnet_sources.mk, v1.6.1),
+        # bbwenet_data.c included (see config.h: MSVC needs the BWE structs).
         "opus/dnn/osce.c",
         "opus/dnn/osce_features.c",
         "opus/dnn/nndsp.c",
         "opus/dnn/lace_data.c",
         "opus/dnn/nolace_data.c",
+        # compiled but unused (ENABLE_OSCE_BWE is not defined): see config.h
+        "opus/dnn/bbwenet_data.c",
       ],
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")",

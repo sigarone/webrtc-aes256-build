@@ -30,10 +30,12 @@ Verified on 2026-12-09:
   linked against the v1.6.1 tree with this directory's `config.h` and the new
   weights.
 
-What 1.6 adds that this addon leaves out: OSCE-BWE (a blind bandwidth extension
+What 1.6 adds that this addon does not use: OSCE-BWE (a blind bandwidth extension
 that only runs after `OPUS_SET_OSCE_BWE(1)`, which nothing here sends) -
-`DISABLE_BBWENET` in `config.h`, no `bbwenet_data.c`, weights not extracted, as
-in the phone build (`m150/patches/P4a`). DRED and QEXT stay off.
+`ENABLE_OSCE_BWE` is not defined. Unlike the phone build (`m150/patches/P4a`,
+`DISABLE_BBWENET`), the addon compiles the bbwenet network and extracts its
+weights: with `DISABLE_BBWENET`, `dnn/osce_structs.h` has an empty struct that
+MSVC rejects (C2016; the first osce-2 build failed on it). DRED and QEXT stay off.
 
 ## Source-file provenance (why nothing here was copied from a private repo)
 

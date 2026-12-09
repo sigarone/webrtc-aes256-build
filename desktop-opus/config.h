@@ -62,10 +62,12 @@
  * leaves the bbwenet network and its weights out, like the phone build. */
 #define ENABLE_OSCE 1
 
-/* Upstream's own switch (dnn/osce.c, dnn/osce_structs.h) for the OSCE-BWE
- * network: without it osce_structs.h includes bbwenet_data.h, which this build
- * neither extracts nor compiles (see m150/patches/P4a). */
-#define DISABLE_BBWENET 1
+/* OSCE-BWE (libopus 1.6): ENABLE_OSCE_BWE is NOT defined, so the decoder never
+ * extends the band (it would need OPUS_SET_OSCE_BWE(1), which nothing here
+ * sends). The bbwenet network itself IS compiled (dnn/bbwenet_data.c + its
+ * weights, see fetch-opus-dnn-weights.sh): upstream's DISABLE_BBWENET leaves
+ * osce_structs.h with an empty struct (OSCEBWEState), which MSVC rejects
+ * (C2016), and the phone builds (clang) accept. Dead weight on a desktop. */
 
 /* Without this, every dnn/*_data.c ALSO compiles a float copy of each int8
  * weight matrix and nnet.c runs the float "debug" inference path: ~4x the
