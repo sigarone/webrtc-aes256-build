@@ -1,0 +1,37 @@
+Name: opus
+URL: https://gitlab.xiph.org/xiph/opus
+Version: v1.6.1
+Revision: 22244de5a79bd1d6d623c32e72bf1954b56235be
+Update Mechanism: Manual
+License: Opus-Patent-BSD-3-Clause
+License File: src/COPYING
+Security Critical: yes
+Shipped: yes
+CPEPrefix: cpe:/a:opus-codec:opus
+
+Description:
+This directory contains a copy of Opus library
+
+This library is used by Chrome Remote Desktop and WebRTC for audio stream
+encoding/decoding.
+
+Local Modifications (Q-Audion M150 build):
+src/ is not the copy that Chromium's third_party pin carries (55513e81,
+v1.5.2-84). It is xiph/opus v1.6.1 fetched by m150/ci/vendor-opus.sh at exactly
+the Revision above (the whole tree except training code, docs and CI files;
+the dnn/*_data.[ch] weights come from m150/fetch-opus-dnn-weights.sh).
+The series patch P4c-opus-161-chromium.patch carries what Chromium itself
+keeps on top of v1.6.1 (chromium/src/third_party 2a9d2052):
+  no-assertion-messages: do not print celt_fatal() messages in official
+    builds (BUILD.gn defines CHROMIUM_NO_LOGGING; crbug.com/1053572).
+  avx2-rounding-shift-overflow: round like silk_RSHIFT_ROUND() in the AVX2
+    NSQ_del_dec, so it cannot overflow (upstream 212d66c2, not in a release).
+and the BUILD.gn of that roll (AVX2 runtime-detected source set), plus
+PACKAGE_VERSION so that opus_get_version_string() reports "libopus 1.6.1".
+P4a then adds deep PLC and OSCE on arm64 and x64.
+
+Opus' own unit tests are located in ./src/tests
+Additional chromium tests are located in ./tests, and require chromium
+checkout to run the tests.
+
+Update DEPS entry for object_name, sha, size, and generation when updating test resource.

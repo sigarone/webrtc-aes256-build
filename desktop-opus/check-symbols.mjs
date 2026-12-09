@@ -38,7 +38,7 @@ const deepPlcHits = ['fargan', 'FARGAN', 'lpcnet', 'LPCNET'].filter(contains);
 
 // OSCE — LACE/NoLACE. Required proof strings below were extracted and
 // confirmed present, verbatim, in the REAL dnn/lace_data.c / nolace_data.c
-// from the pinned weights tarball (opus-dnn-weights-160753e9 — see
+// from the pinned weights tarball (opus-dnn-weights-a5177ec6 — see
 // PINS.md): every weight in those files is registered under a
 // `"lace_..."` / `"nolace_..."` literal name, same WeightArray mechanism as
 // FARGAN above. `osce_enhance_frame` (dnn/osce.h's actual public entry

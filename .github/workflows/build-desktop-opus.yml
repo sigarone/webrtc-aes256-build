@@ -43,10 +43,10 @@ on:
         required: true
       opus_commit:
         description: "xiph/opus commit to build (40 hex chars) - default is the exact commit the phone (M150) builds already use, see desktop-opus/PINS.md"
-        default: "55513e81d8f606bd75d0ff773d2144e5f2a732f5"
+        default: "22244de5a79bd1d6d623c32e72bf1954b56235be"
       opus_weights_sha256:
         description: "sha256 of the Opus DNN weights tarball for opus_commit above - default is PINS.md's verified value"
-        default: "160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58"
+        default: "a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e"
 
 env:
   IN_SUFFIX: ${{ github.event.inputs.release_suffix }}

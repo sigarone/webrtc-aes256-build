@@ -47,10 +47,12 @@ SELF_DIR = os.path.dirname(os.path.abspath(__file__))
 WEBRTC_SRC_PIN = "a6e44487fb2a1bf9d6e741fe25cb21d21d478215"
 BORINGSSL_PIN = "f91f1447397c6719f9774dfb8e67329378e1f3d3"
 # chromium/src/third_party (DEPS 'src/third_party'); Opus is vendored inline
-# there, see m150/ci/sync.sh.
+# there at 55513e81 and replaced by xiph/opus v1.6.1 at OPUS_PIN by
+# m150/ci/vendor-opus.sh (called from m150/ci/sync.sh).
 THIRD_PARTY_PIN = "7c92732938de0ef7e28f5da231994723f938f407"
-OPUS_PIN = "55513e81d8f606bd75d0ff773d2144e5f2a732f5"
-OPUS_WEIGHTS_SHA256 = "160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58"
+OPUS_PIN = "22244de5a79bd1d6d623c32e72bf1954b56235be"
+OPUS_VERSION = "v1.6.1"
+OPUS_WEIGHTS_SHA256 = "a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e"
 OPUS_WEIGHTS_URL = "https://media.xiph.org/opus/models/opus_data-%s.tar.gz" % OPUS_WEIGHTS_SHA256
 
 
@@ -138,6 +140,7 @@ def main():
             "boringssl_sha": cross_check("BORINGSSL_SHA", BORINGSSL_PIN),
             "third_party_sha": cross_check("THIRD_PARTY_SHA", THIRD_PARTY_PIN),
             "opus_sha": cross_check("OPUS_SHA", OPUS_PIN),
+            "opus_version": OPUS_VERSION,
         },
         "patches": patch_hashes(series, variant),
         "opus_dnn_weights": {

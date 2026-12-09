@@ -22,7 +22,7 @@ set -eu
 # EXACT commit the phone builds (m150/README.md pin table) already use, not
 # just "a" tagged release, so desktop's OSCE behavior matches Android/iOS
 # instead of merely also having OSCE from a possibly-different revision).
-DEFAULT_OPUS_COMMIT="55513e81d8f606bd75d0ff773d2144e5f2a732f5"
+DEFAULT_OPUS_COMMIT="22244de5a79bd1d6d623c32e72bf1954b56235be"  # xiph/opus v1.6.1
 
 usage() { echo "usage: $0 <dest> [commit]" >&2; exit 2; }
 [ $# -ge 1 ] && [ $# -le 2 ] || usage

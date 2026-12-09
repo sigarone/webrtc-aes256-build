@@ -1,4 +1,4 @@
-# Build for the desktop-opus addon — libopus (xiph/opus @ 55513e81, see
+# Build for the desktop-opus addon — libopus (xiph/opus v1.6.1 @ 22244de5, see
 # PINS.md) WITH deep PLC (FARGAN) AND OSCE (LACE/NoLACE).
 #
 # Derived from qaudion-desktop's native/binding.gyp (private repo, deep-PLC
@@ -13,13 +13,13 @@
 # after this file already exists in the repo), cross-checked against:
 #   - qaudion-desktop's own binding.gyp (deep-PLC file list, verbatim)
 #   - m150/patches/P4a-opus-dnn-osce-build.patch (OSCE file list: xiph/opus's
-#     own OSCE_SOURCES minus dnn/bbwenet_data.c, which does not exist at
-#     this Opus revision)
+#     own OSCE_SOURCES minus dnn/bbwenet_data.c: v1.6 has an OSCE-BWE
+#     network, left out here by DISABLE_BBWENET in config.h, like the phones)
 #   - upstream xiph/opus's OWN build description at the pinned commit
 #     (celt_sources.mk CELT_SOURCES, silk_sources.mk SILK_SOURCES +
 #     SILK_SOURCES_FLOAT, opus_sources.mk OPUS_SOURCES + OPUS_SOURCES_FLOAT,
 #     lpcnet_sources.mk DEEP_PLC_SOURCES + OSCE_SOURCES — fetched from
-#     raw.githubusercontent.com/xiph/opus/55513e81.../*_sources.mk and diffed
+#     raw.githubusercontent.com/xiph/opus/v1.6.1/*_sources.mk and diffed
 #     file-for-file against this list; every path below was also confirmed to
 #     exist in the pinned commit's git tree via the GitHub trees API). This
 #     is what caught celt/mini_kfft.c: it was in an earlier version of this
@@ -187,8 +187,8 @@
         "opus/dnn/plc_data.c",
         # OSCE (LACE / NoLACE) — the addition over the private repo's list.
         # File list is xiph/opus's own OSCE_SOURCES (lpcnet_sources.mk) minus
-        # dnn/bbwenet_data.c (OSCE-BWE; does not exist at this Opus
-        # revision — see PINS.md and P4a's own verification note).
+        # dnn/bbwenet_data.c (OSCE-BWE, left out: DISABLE_BBWENET in
+        # config.h — see PINS.md and P4a).
         "opus/dnn/osce.c",
         "opus/dnn/osce_features.c",
         "opus/dnn/nndsp.c",

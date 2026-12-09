@@ -1,6 +1,6 @@
 #!/bin/sh
 # fetch-opus-dnn-weights.sh - download the Opus DNN model weight tarball for
-# the pinned Opus source (55513e81d8f606bd75d0ff773d2144e5f2a732f5), verify
+# the pinned Opus source (v1.6.1, 22244de5a79bd1d6d623c32e72bf1954b56235be), verify
 # its sha256, and extract ONLY the deep-PLC / FARGAN / PitchDNN weight
 # sources plus the OSCE LACE/NoLACE weights (see the comment near
 # ALLOWED_MEMBERS) into <opus_src>/dnn/.
@@ -28,23 +28,23 @@ OPUS_SRC=$1
 OPUS_SRC=$(CDPATH= cd -- "$OPUS_SRC" && pwd)
 [ -d "$OPUS_SRC/dnn" ] || { echo "::error::fetch-opus-dnn-weights: $OPUS_SRC/dnn missing - is this really the Opus checkout?" >&2; exit 2; }
 
-# Pinned to Opus commit 55513e81d8f606bd75d0ff773d2144e5f2a732f5 (webrtc-plan.md
-# v2 D6 / m150 §2.1). The hash below is BOTH the tarball's own sha256 AND the
-# literal string dnn/download_model.sh at that commit passes to itself as the
-# expected checksum (upstream names the file after its own hash, see the
-# cross-check below) - resolved 2026-09-28 from
-# https://raw.githubusercontent.com/xiph/opus/55513e81d8f606bd75d0ff773d2144e5f2a732f5/autogen.sh
-# ("dnn/download_model.sh 160753e98319...") and verified live by downloading
-# the tarball once into a local scratch directory and
-# running sha256sum on it (exact match).
-MODEL_SHA256=160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58
+# Pinned to Opus v1.6.1, commit 22244de5a79bd1d6d623c32e72bf1954b56235be (was
+# 55513e81 / tarball 160753e9...). The hash below is BOTH the tarball's own
+# sha256 AND the literal string that release's autogen.sh hands to
+# dnn/download_model.sh as the expected checksum (upstream names the file after
+# its own hash) - resolved 2026-12-09 from
+# https://raw.githubusercontent.com/xiph/opus/v1.6.1/autogen.sh
+# ("dnn/download_model.sh a5177ec6fb7d...") and verified by downloading the
+# tarball (134,674,421 bytes) and running sha256sum on it (exact match).
+MODEL_SHA256=a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e
 MODEL_URL="https://media.xiph.org/opus/models/opus_data-${MODEL_SHA256}.tar.gz"
 
 # dnn/*_data.[ch] to extract. PLC + FARGAN + PitchDNN are load-bearing for
 # deep PLC (decoder complexity >= 5); LACE/NoLACE are the OSCE weights that
-# P4a compiles in on arm64 (ENABLE_OSCE; complexity 6 = LACE, 7 = NoLACE,
-# kQaudionDefaultDecoderComplexity = 7). There is no OSCE-BWE model at this
-# Opus revision. DRED (dred_rdovae_*, lossgen_data) is intentionally NOT
+# P4a compiles in on arm64 and x64 (ENABLE_OSCE; complexity 6 = LACE, 7 =
+# NoLACE, kQaudionDefaultDecoderComplexity = 7). The tarball of v1.6.1 also
+# has the OSCE-BWE model (dnn/bbwenet_data.[ch]); it is not extracted because
+# P4a does not compile OSCE-BWE in (WebRTC never asks the decoder for it). DRED (dred_rdovae_*, lossgen_data) is intentionally NOT
 # extracted: DRED is off and those files are the bulk of the tarball.
 # Every one of these files is compiled into the library (no USE_WEIGHTS_FILE),
 # so nothing is ever fetched at runtime.

@@ -263,6 +263,6 @@ jobs:
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "M150 Android AAR (plain), source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@55513e81. See BUILDINFO.json and the build-provenance attestation." \
+            --notes "M150 Android AAR (plain), source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@22244de5 (v1.6.1). See BUILDINFO.json and the build-provenance attestation." \
             out/* \
             || echo "::warning::GITHUB_TOKEN could not create release $TAG (HTTP 403 seen 2026-09-29). The artifact is attested and sha256-verified; the maintainer publishes it from this run with a personal token."
