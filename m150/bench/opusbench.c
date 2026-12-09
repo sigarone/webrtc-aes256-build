@@ -35,9 +35,10 @@ static OpusEncoder *mk_enc(int maxbw) {
   if (!e) { fprintf(stderr, "encoder create %d\n", err); exit(2); }
   opus_encoder_ctl(e, OPUS_SET_BITRATE(32000));
   opus_encoder_ctl(e, OPUS_SET_VBR(0));
-  opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(9));
-  opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(1));
-  opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(10));
+  /* OB_CPLX, OB_FEC, OB_LOSS override the wire policy for experiments */
+  opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(getenv("OB_CPLX") ? atoi(getenv("OB_CPLX")) : 9));
+  opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(getenv("OB_FEC") ? atoi(getenv("OB_FEC")) : 1));
+  opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(getenv("OB_LOSS") ? atoi(getenv("OB_LOSS")) : 10));
   opus_encoder_ctl(e, OPUS_SET_DTX(0));
   opus_encoder_ctl(e, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
   opus_encoder_ctl(e, OPUS_SET_MAX_BANDWIDTH(maxbw));

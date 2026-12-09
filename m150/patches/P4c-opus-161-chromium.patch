@@ -6,7 +6,8 @@ pinned third_party revision is the 55513e81 snapshot, v1.5.2-84) with
 xiph/opus v1.6.1 (22244de5a79bd1d6d623c32e72bf1954b56235be), verified by full
 commit sha, and stages it. This patch then carries the same changes Chromium
 itself makes on top of v1.6.1 (chromium/src/third_party 2a9d2052, "opus: Roll to
-v1.6.1", whose README.chromium lists exactly these two local patches):
+v1.6.1", whose README.chromium lists exactly these two local patches), plus one
+Q-Audion fix (opus_encoder.c, below):
 
 - opus/src/celt/arch.h: celt_fatal() prints nothing when CHROMIUM_NO_LOGGING
   is defined (official builds); Chromium's 0001-no-assertion-messages.patch
@@ -24,6 +25,17 @@ v1.6.1", whose README.chromium lists exactly these two local patches):
   in no entry; the one new library file of the release is dnn/bbwenet_data.c,
   OSCE_BWE only, see P4a). Chromium's diff of that file was taken between
   the pinned third_party (7c927329) and 2a9d2052 and applied unchanged.
+- opus/src/src/opus_encoder.c: the bit budget handed to SILK is computed as in
+  v1.5.2 again (total_bitRate = 8*bytes*integer frame rate). v1.6 commit
+  f383ea82 ("Simplify bitrate<->bits conversion code") made it exact, which for
+  60 ms packets (16.67 per second; the integer rate is 16) is about 4% more,
+  and a SILK-only 60 ms CBR packet with in-band FEC then has no room left: the
+  gain loop in silk_encode_frame_FLP() cuts the main layer. Found by bisecting
+  v1.5.2-84..v1.6.1 on the app's wire policy (32 kbit/s CBR, FEC, wideband
+  ceiling): PESQ-WB 2.5 -> 1.6 (no loss, 3 LibriSpeech files); reverting only
+  this line gives 2.5 again. Frame sizes with an integer frame rate (10, 20,
+  40 ms) and the hybrid/CELT 60 ms packets (coded as 20 ms frames) are
+  unaffected, so this is bit-identical to v1.6.1 there. Not Chromium's.
 - opus/BUILD.gn also defines PACKAGE_VERSION="1.6.1" for the opus target:
   Chromium builds without it, so opus_get_version_string() answers
   "libopus unknown"; m150/gates.sh (G11) now reads "libopus 1.6.1" from the
@@ -202,3 +214,24 @@ index 02038fced6..8d1d0f9e1e 100644
  
          /* Saturate output */
          out[ i ] = silk_sat16(out32);
+diff --git a/opus/src/src/opus_encoder.c b/opus/src/src/opus_encoder.c
+index a74631fc24..ac60043904 100644
+--- a/opus/src/src/opus_encoder.c
++++ b/opus/src/src/opus_encoder.c
+@@ -2048,7 +2048,15 @@ static opus_int32 opus_encode_frame_native(OpusEncoder *st, const opus_res *pcm,
+         const opus_res *pcm_silk;
+ 
+         /* Distribute bits between SILK and CELT */
+-        total_bitRate = bits_to_bitrate(bits_target, st->Fs, frame_size);
++        /* Q-Audion (P4c): the bit budget handed to SILK as v1.5.2 computed it. v1.6
++           (f383ea82, "Simplify bitrate<->bits conversion code") turned this into the
++           exact bits_to_bitrate(); for 60 ms packets (16.67 frames/s, the integer
++           frame rate used here is 16) that is about 4% more than before, which leaves a
++           SILK-only 60 ms CBR packet with in-band FEC no room: the gain loop in
++           silk_encode_frame_FLP() then cuts the main layer (PESQ-WB 4.3 -> 1.6 at
++           32 kbit/s, wideband ceiling, FEC on). Identical to v1.6.1 for frame sizes that
++           are an integer number of frames per second. */
++        total_bitRate = 8*(bits_target/8)*(st->Fs/frame_size);
+         if( st->mode == MODE_HYBRID ) {
+             /* Base rate for SILK */
+             st->silk_mode.bitRate = compute_silk_rate_for_hybrid(total_bitRate,

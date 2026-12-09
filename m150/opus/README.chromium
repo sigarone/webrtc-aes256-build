@@ -26,6 +26,8 @@ keeps on top of v1.6.1 (chromium/src/third_party 2a9d2052):
     builds (BUILD.gn defines CHROMIUM_NO_LOGGING; crbug.com/1053572).
   avx2-rounding-shift-overflow: round like silk_RSHIFT_ROUND() in the AVX2
     NSQ_del_dec, so it cannot overflow (upstream 212d66c2, not in a release).
+plus one Q-Audion fix in opus_encoder.c (the SILK bit budget of 60 ms
+packets as v1.5.2 computed it; see the patch header),
 and the BUILD.gn of that roll (AVX2 runtime-detected source set), plus
 PACKAGE_VERSION so that opus_get_version_string() reports "libopus 1.6.1".
 P4a then adds deep PLC and OSCE on arm64 and x64.

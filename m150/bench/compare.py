@@ -15,7 +15,7 @@ usage: compare.py <old_bin> <new_bin> <workdir> <corpus-list.txt> [--n N] [--sec
 """
 import json, math, os, random, subprocess, sys
 import numpy as np
-from scipy.signal import resample_poly
+from scipy.signal import resample_poly, correlate
 from pesq import pesq
 from pystoi import stoi
 
@@ -133,12 +133,18 @@ def main():
                     run([bins[d], "dec", pkt, mp if pl else "-", o, "7"])
                     y = np.fromfile(o, dtype="<i2")
                     # the codec delay (look-ahead) shifts the output; PESQ and STOI both need aligned signals, so align by cross-correlation on 16 kHz
-                    y16 = to16k(y)
-                    m = min(len(ref16), len(y16))
-                    a, b = ref16[:m], y16[:m]
-                    lag = np.argmax(np.correlate(a[:32000], b[:32000 + 800], mode="valid")[:801]) if m > 33000 else 0
-                    b2 = b[lag:]
-                    a2 = a[:len(b2)]
+                    # the codec delay (look-ahead, about 310 samples at 48 kHz) shifts the output; align by FFT cross-correlation
+                    x48 = pcm[fi][1].astype(np.float64)
+                    m48 = min(len(x48), len(y))
+                    seg = min(m48, 48000 * 5)
+                    cc = correlate(y[:seg].astype(np.float64), x48[:seg], mode="full", method="fft")
+                    lag = int(np.argmax(cc)) - (seg - 1)
+                    lag = max(0, min(lag, 2000))
+                    yy = y[lag:m48].astype(np.float64)
+                    xx = x48[:len(yy)]
+                    a2, b2 = to16k(xx), to16k(yy)
+                    m = min(len(a2), len(b2))
+                    a2, b2 = a2[:m], b2[:m]
                     s = lambda z: np.clip(z, -32768, 32767).astype(np.int16)
                     pv = pesq(16000, s(a2).astype(np.float32) / 32768, s(b2).astype(np.float32) / 32768, "wb")
                     sv = stoi(a2 / 32768, b2 / 32768, 16000)

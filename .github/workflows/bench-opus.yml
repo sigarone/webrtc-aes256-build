@@ -1,0 +1,51 @@
+name: bench-opus-old-vs-new
+
+# Old (55513e81 + its weights) against new (v1.6.1 + its weights) libopus, built from the
+# BUILD.gn file lists the pipeline patches (m150/bench), on the architectures the apps use:
+# ubuntu-24.04-arm (aarch64 NEON, what the phones run) and ubuntu-latest (x64). Nothing is
+# published; the result is a workflow artifact and the job summary. Manual only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_ref:
+        description: "git ref of this repo that still carries the 55513e81 pipeline"
+        default: "origin/main"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install numpy
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-numpy
+      - name: Prepare the old and the new source trees
+        env:
+          OLD_REF: ${{ github.event.inputs.old_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash m150/bench/prepare-trees.sh "$RUNNER_TEMP/trees" "$OLD_REF"
+      - name: Build both libraries and the harness
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m | sed 's/aarch64/arm64/; s/x86_64/x64/')
+          for v in old new; do JOBS=4 python3 m150/bench/build-variant.py "$RUNNER_TEMP/trees/$v" "$ARCH" "$RUNNER_TEMP/bld-$v"; "$RUNNER_TEMP/bld-$v/opusbench" info; done
+      - name: Interop, decoder agreement, CPU per frame
+        run: python3 m150/bench/cpu-check.py "$RUNNER_TEMP/bld-old/opusbench" "$RUNNER_TEMP/bld-new/opusbench" "$RUNNER_TEMP/work" "$RUNNER_TEMP/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-${{ matrix.os }}
+          path: ${{ runner.temp }}/result.json
