@@ -31,11 +31,11 @@ static int bw_of(const char *s) {
 
 static OpusEncoder *mk_enc(int maxbw) {
   int err;
-  OpusEncoder *e = opus_encoder_create(FS, 1, OPUS_APPLICATION_VOIP, &err);
+  OpusEncoder *e = opus_encoder_create(FS, 1, getenv("OB_APP") && atoi(getenv("OB_APP")) ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP, &err);
   if (!e) { fprintf(stderr, "encoder create %d\n", err); exit(2); }
-  opus_encoder_ctl(e, OPUS_SET_BITRATE(32000));
+  opus_encoder_ctl(e, OPUS_SET_BITRATE(getenv("OB_BR") ? atoi(getenv("OB_BR")) : 32000));
   opus_encoder_ctl(e, OPUS_SET_VBR(0));
-  /* OB_CPLX, OB_FEC, OB_LOSS override the wire policy for experiments */
+  /* OB_CPLX, OB_FEC, OB_LOSS, OB_BR (bit/s), OB_APP (1 = AUDIO) override the wire policy for experiments */
   opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(getenv("OB_CPLX") ? atoi(getenv("OB_CPLX")) : 9));
   opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(getenv("OB_FEC") ? atoi(getenv("OB_FEC")) : 1));
   opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(getenv("OB_LOSS") ? atoi(getenv("OB_LOSS")) : 10));
