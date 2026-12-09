@@ -19,6 +19,7 @@
 third_party P4c-opus-161-chromium.patch
 third_party P4a-opus-dnn-osce-build.patch
 . P4b-opus-deep-plc-osce.patch
+. P4d-opus-version-report.patch
 . P5-opus-fec-floor-complexity.patch
 #
 # Crypto author again: transport hardening, applied last because it is the

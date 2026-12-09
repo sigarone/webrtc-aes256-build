@@ -1,0 +1,66 @@
+Opus: the "Q-AUDION opus-dec" log line reports the libopus version string, and
+that keeps the string in the binary (gate G11).
+
+opus_get_version_string() ("libopus " PACKAGE_VERSION; P4c defines
+PACKAGE_VERSION="1.6.1") is not called by WebRTC, so the linker drops it and
+the artifact does not contain the string at all (the first dplc-17 Android
+build stopped at G11 for that reason). WebRtcOpus_LibraryVersion() returns it,
+and the one-per-process decoder log line of P4b prints it as lib=... , so the
+self-check of every call log now also says which libopus the phone runs.
+
+Touches (dir "."): modules/audio_coding/codecs/opus/audio_decoder_opus.cc,
+opus_interface.cc, opus_interface.h. Applies on top of P4b (and nothing else of
+the series touches these files); checked with P4b applied to the files of
+sigarone/webrtc a6e44487fb2a.
+
+diff --git a/modules/audio_coding/codecs/opus/audio_decoder_opus.cc b/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
+index d671a3e..8e74720 100644
+--- a/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
++++ b/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
+@@ -67,7 +67,8 @@ AudioDecoderOpusImpl::AudioDecoderOpusImpl(const FieldTrialsView& field_trials,
+                         << " osce_compiled=" << kOsceCompiledIn
+                         << " codec_plc=" << (generate_plc_ ? 1 : 0)
+                         << " complexity="
+-                        << WebRtcOpus_DecoderComplexity(dec_state_);
++                        << WebRtcOpus_DecoderComplexity(dec_state_)
++                        << " lib=" << WebRtcOpus_LibraryVersion();
+   }
+ }
+ 
+diff --git a/modules/audio_coding/codecs/opus/opus_interface.cc b/modules/audio_coding/codecs/opus/opus_interface.cc
+index 72b73f0..e891d31 100644
+--- a/modules/audio_coding/codecs/opus/opus_interface.cc
++++ b/modules/audio_coding/codecs/opus/opus_interface.cc
+@@ -515,6 +515,11 @@ int WebRtcOpus_DecoderComplexity(OpusDecInst* inst) {
+   return complexity;
+ }
+ 
++// Q-Audion (P4d): see the declaration.
++const char* WebRtcOpus_LibraryVersion(void) {
++  return opus_get_version_string();
++}
++
+ /* For decoder to determine if it is to output speech or comfort noise. */
+ static int16_t DetermineAudioType(OpusDecInst* inst, size_t encoded_bytes) {
+   // Audio type becomes comfort noise if `encoded_byte` is 1 and keeps
+diff --git a/modules/audio_coding/codecs/opus/opus_interface.h b/modules/audio_coding/codecs/opus/opus_interface.h
+index ae0f02a..d6f41a4 100644
+--- a/modules/audio_coding/codecs/opus/opus_interface.h
++++ b/modules/audio_coding/codecs/opus/opus_interface.h
+@@ -423,6 +423,16 @@ void WebRtcOpus_DecoderInit(OpusDecInst* inst);
+  */
+ int WebRtcOpus_DecoderComplexity(OpusDecInst* inst);
+ 
++/****************************************************************************
++ * WebRtcOpus_LibraryVersion()
++ *
++ * Q-Audion (P4d): the version string of the libopus this binary links
++ * (opus_get_version_string(), "libopus 1.6.1" in the M150 builds). Used by
++ * the "Q-AUDION opus-dec" log line; as a reference to the function it also
++ * keeps the string in the binary, where the m150 gate G11 reads it.
++ */
++const char* WebRtcOpus_LibraryVersion(void);
++
+ /****************************************************************************
+  * WebRtcOpus_Decode(...)
+  *
