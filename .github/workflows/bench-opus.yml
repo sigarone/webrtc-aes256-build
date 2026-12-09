@@ -6,6 +6,10 @@ name: bench-opus-old-vs-new
 # published; the result is a workflow artifact and the job summary. Manual only.
 
 on:
+  # pull_request: a workflow that is not on the default branch yet cannot be dispatched by hand.
+  pull_request:
+    paths:
+      - '.github/workflows/bench-opus.yml'
   workflow_dispatch:
     inputs:
       old_ref:
@@ -35,7 +39,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends python3-numpy
       - name: Prepare the old and the new source trees
         env:
-          OLD_REF: ${{ github.event.inputs.old_ref }}
+          OLD_REF: ${{ github.event.inputs.old_ref || 'origin/main' }}
           GH_TOKEN: ${{ github.token }}
         run: bash m150/bench/prepare-trees.sh "$RUNNER_TEMP/trees" "$OLD_REF"
       - name: Build both libraries and the harness
