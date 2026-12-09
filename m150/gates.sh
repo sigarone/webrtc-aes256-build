@@ -1,5 +1,5 @@
 #!/bin/sh
-# gates.sh - binary gates G1-G10 for the M150 builds (Android, iOS, Windows; plan
+# gates.sh - binary gates G1-G11 for the M150 builds (Android, iOS, Windows; plan
 # webrtc-plan.md v2 §2.5). Stops at the FIRST failing gate (fail closed,
 # same convention as ci/assert-no-key-strings.sh: an inconclusive check is a
 # failure, never a pass-by-default).
@@ -211,6 +211,39 @@ done
 [ "$found" -eq 1 ] || gate_fail "G4 (none of $NAME1/$NAME2/$NAME3 found in any binary via nm or raw scan)"
 echo "::endgroup::"
 gate_ok G4
+
+# ---------------------------------------------------------------------------
+# G11 - the libopus inside the artifact is the pinned release, and OSCE is in.
+#   (a) 'libopus 1.6.1': opus_get_version_string() is "libopus " PACKAGE_VERSION
+#       and P4c defines PACKAGE_VERSION for the opus target, so this literal
+#       proves which libopus was compiled; the old "libopus unknown" (Chromium
+#       builds without PACKAGE_VERSION) or another version must not be the
+#       only one present. OPUS_VERSION below = m150/buildinfo.py OPUS_VERSION.
+#   (b) OSCE LACE and NoLACE weights are compiled in: the WeightArray tables
+#       keep the layer names as strings (parse_weights() looks arrays up by
+#       name), which survive stripping. One always-present name of each model
+#       is read LIVE from the checked-out dnn_dir (a *_bias array: the *_float
+#       copies only exist in the debug-float build, which P4a switches off).
+#   (c) OSCE-BWE is deliberately not compiled in (P4a): a "bbwenet_" weight name
+#       in the binary means the build is not the one that was reviewed.
+# ---------------------------------------------------------------------------
+echo "::group::G11: libopus version + OSCE (LACE/NoLACE) present"
+OPUS_VERSION=1.6.1
+any_hit "libopus $OPUS_VERSION" || gate_fail "G11 (version string 'libopus $OPUS_VERSION' not found - the artifact does not carry the pinned libopus)"
+for f in $BINARIES; do
+  if grep -a -q -F -- 'libopus unknown' "$f" 2>/dev/null; then gate_fail "G11 ('libopus unknown' in $f - an opus built without PACKAGE_VERSION, i.e. not the P4c build)"; fi
+done
+[ -f "$DNN_DIR/lace_data.c" ] || gate_fail "G11 (dnn_dir has no lace_data.c: $DNN_DIR)"
+[ -f "$DNN_DIR/nolace_data.c" ] || gate_fail "G11 (dnn_dir has no nolace_data.c: $DNN_DIR)"
+LACE_NAME=$(grep -m1 -oE '^[[:space:]]*\{"lace_[A-Za-z0-9_]*_bias"' "$DNN_DIR/lace_data.c" | grep -oE 'lace_[A-Za-z0-9_]*_bias')
+NOLACE_NAME=$(grep -m1 -oE '^[[:space:]]*\{"nolace_[A-Za-z0-9_]*_bias"' "$DNN_DIR/nolace_data.c" | grep -oE 'nolace_[A-Za-z0-9_]*_bias')
+[ -n "$LACE_NAME" ] && [ -n "$NOLACE_NAME" ] || gate_fail "G11 (could not extract LACE/NoLACE weight names from $DNN_DIR - source layout changed?)"
+echo "expected OSCE weight names: $LACE_NAME / $NOLACE_NAME"
+any_hit "$LACE_NAME" || gate_fail "G11 (LACE weight name '$LACE_NAME' not in any binary - OSCE not compiled in)"
+any_hit "$NOLACE_NAME" || gate_fail "G11 (NoLACE weight name '$NOLACE_NAME' not in any binary - OSCE not compiled in)"
+if any_hit 'bbwenet_'; then gate_fail "G11 (OSCE-BWE weights 'bbwenet_' present - P4a does not compile OSCE-BWE in)"; fi
+echo "::endgroup::"
+gate_ok G11
 
 # ---------------------------------------------------------------------------
 # G5 - no codec internals exported. Android: llvm-nm -D --defined-only must

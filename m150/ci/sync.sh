@@ -84,7 +84,15 @@ BORINGSSL_PIN=f91f1447397c6719f9774dfb8e67329378e1f3d3
 # previous check looked for third_party/opus/src/.git, which does not exist,
 # so every sync would have failed closed).
 THIRD_PARTY_PIN=7c92732938de0ef7e28f5da231994723f938f407
-OPUS_PIN=55513e81d8f606bd75d0ff773d2144e5f2a732f5
+# libopus: the copy inside THIRD_PARTY_PIN is the 55513e81 snapshot
+# (OPUS_BASE_PIN, v1.5.2-84, checked below through its README.chromium: it is
+# the base P4c's BUILD.gn hunks apply to). Before any patch is applied,
+# m150/ci/vendor-opus.sh replaces third_party/opus/src with xiph/opus v1.6.1
+# (OPUS_PIN, tag OPUS_TAG; full-sha verified there) and re-stages it. Keep
+# OPUS_PIN identical to m150/buildinfo.py and m150/opus/README.chromium.
+OPUS_BASE_PIN=55513e81d8f606bd75d0ff773d2144e5f2a732f5
+OPUS_PIN=22244de5a79bd1d6d623c32e72bf1954b56235be
+OPUS_TAG=v1.6.1
 # Dependencies that carry U-* backport patches (same DEPS file): the patches are written against
 # exactly these revisions.
 DAV1D_PIN=1718ff9aded99f0a89f5c7940d6afb8948301e33
@@ -264,19 +272,32 @@ check_pin "third_party/boringssl" "$WORKDIR/src/third_party/boringssl/src"  "$BO
 check_pin "third_party/dav1d"     "$WORKDIR/src/third_party/dav1d/libdav1d"      "$DAV1D_PIN"
 check_pin "third_party/libvpx"    "$WORKDIR/src/third_party/libvpx/source/libvpx" "$LIBVPX_PIN"
 check_pin "third_party/libyuv"    "$WORKDIR/src/third_party/libyuv"              "$LIBYUV_PIN"
-# Opus: inline in the third_party repo verified just above; its README must
-# name exactly the pinned upstream commit, and opus/src must not have been
+# Opus: inline in the third_party repo verified just above. Its README must
+# name the base snapshot (OPUS_BASE_PIN) before the replacement, and the
+# pinned xiph/opus release (OPUS_PIN) after it; opus/src must not have been
 # turned into a separate (unverified) checkout by a DEPS change.
 OPUS_README="$WORKDIR/src/third_party/opus/README.chromium"
 if [ -d "$WORKDIR/src/third_party/opus/src/.git" ]; then
-  check_pin "third_party/opus" "$WORKDIR/src/third_party/opus/src" "$OPUS_PIN"
-elif ! grep -qx "Revision: $OPUS_PIN" "$OPUS_README" 2>/dev/null; then
-  echo "::error::sync: $OPUS_README does not record 'Revision: $OPUS_PIN'" >&2
+  echo "::error::sync: third_party/opus/src is a separate checkout now - the vendor-opus.sh/P4c pair assumes the inline copy" >&2
+  fail=1
+elif ! grep -qx "Revision: $OPUS_BASE_PIN" "$OPUS_README" 2>/dev/null; then
+  echo "::error::sync: $OPUS_README does not record 'Revision: $OPUS_BASE_PIN' (the base copy P4c is written against)" >&2
   fail=1
 else
-  echo "third_party/opus: inline in third_party@$THIRD_PARTY_PIN, README.chromium Revision: $OPUS_PIN"
+  echo "third_party/opus: inline in third_party@$THIRD_PARTY_PIN, base Revision: $OPUS_BASE_PIN"
 fi
 [ "$fail" -eq 0 ] || { echo "::error::sync: one or more source pins do not match - refusing to build from an unverified tree" >&2; exit 1; }
+echo "::endgroup::"
+
+# libopus v1.6.1 replaces the vendored snapshot (fails closed on a sha mismatch).
+SYNC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+echo "::group::sync: vendor xiph/opus $OPUS_TAG ($OPUS_PIN)"
+sh "$SYNC_DIR/vendor-opus.sh" "$WORKDIR/src/third_party" "$OPUS_PIN" "$OPUS_TAG"
+if ! grep -qx "Revision: $OPUS_PIN" "$OPUS_README" 2>/dev/null; then
+  echo "::error::sync: $OPUS_README does not record 'Revision: $OPUS_PIN' after vendor-opus.sh" >&2
+  exit 1
+fi
+echo "third_party/opus: README.chromium Revision: $OPUS_PIN"
 echo "::endgroup::"
 
 du -sh "$WORKDIR/src" 2>/dev/null || true

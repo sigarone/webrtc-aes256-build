@@ -1,0 +1,237 @@
+third_party/opus: libopus v1.6.1 on top of the vendored tree (Chromium's
+own v1.6.1 BUILD.gn changes and local fixes, plus the library version string).
+
+m150/ci/vendor-opus.sh replaces third_party/opus/src (Chromium's copy at the
+pinned third_party revision is the 55513e81 snapshot, v1.5.2-84) with
+xiph/opus v1.6.1 (22244de5a79bd1d6d623c32e72bf1954b56235be), verified by full
+commit sha, and stages it. This patch then carries the same changes Chromium
+itself makes on top of v1.6.1 (chromium/src/third_party 2a9d2052, "opus: Roll to
+v1.6.1", whose README.chromium lists exactly these two local patches), plus one
+Q-Audion fix (opus_encoder.c, below):
+
+- opus/src/celt/arch.h: celt_fatal() prints nothing when CHROMIUM_NO_LOGGING
+  is defined (official builds); Chromium's 0001-no-assertion-messages.patch
+  (crbug.com/1053572), byte for byte.
+- opus/src/silk/x86/NSQ_del_dec_avx2.c: rounding right shift written so that
+  it cannot overflow near INT32_MAX; Chromium's 0004-avx2-rounding-shift-
+  overflow.patch (crbug.com/541783453; upstream 212d66c2, in no release yet),
+  byte for byte. Only the x64 AVX2 build is affected.
+- opus/BUILD.gn: Chromium's v1.6.1 version of it. The only difference from the
+  pinned third_party's file is the run-time detected AVX2 source_set
+  (opus_avx2: celt/x86/pitch_avx.c, silk/float/x86/inner_product_FLP_avx2.c,
+  silk/x86/NSQ_del_dec_avx2.c) and OPUS_X86_MAY_HAVE_AVX2 in place of
+  OPUS_X86_MAY_HAVE_AVX; the library source lists are otherwise unchanged by
+  1.6 (celt_sources.mk, silk_sources.mk, opus_sources.mk differ from 55513e81
+  in no entry; the one new library file of the release is dnn/bbwenet_data.c,
+  OSCE_BWE only, see P4a). Chromium's diff of that file was taken between
+  the pinned third_party (7c927329) and 2a9d2052 and applied unchanged.
+- opus/src/src/opus_encoder.c: the bit budget handed to SILK is computed as in
+  v1.5.2 again (total_bitRate = 8*bytes*integer frame rate). v1.6 commit
+  f383ea82 ("Simplify bitrate<->bits conversion code") made it exact, which for
+  60 ms packets (16.67 per second; the integer rate is 16) is about 4% more,
+  and a SILK-only 60 ms CBR packet with in-band FEC then has no room left: the
+  gain loop in silk_encode_frame_FLP() cuts the main layer. Found by bisecting
+  v1.5.2-84..v1.6.1 on the app's wire policy (32 kbit/s CBR, FEC, wideband
+  ceiling): PESQ-WB 2.5 -> 1.6 (no loss, 3 LibriSpeech files); reverting only
+  this line gives 2.5 again. Frame sizes with an integer frame rate (10, 20,
+  40 ms) and the hybrid/CELT 60 ms packets (coded as 20 ms frames) are
+  unaffected, so this is bit-identical to v1.6.1 there. Not Chromium's.
+- opus/BUILD.gn also defines PACKAGE_VERSION="1.6.1" for the opus target:
+  Chromium builds without it, so opus_get_version_string() answers
+  "libopus unknown"; m150/gates.sh (G11) now reads "libopus 1.6.1" from the
+  artifact to prove which libopus it carries.
+
+Not enabled, on purpose: ENABLE_QEXT (extended-quality bitstream extension, not
+the wire format of the calls), ENABLE_DRED (deep redundancy; no reason to spend
+the bitrate, and its weights stay out of the artifact), ENABLE_OSCE_BWE (see P4a).
+
+Applies inside src/third_party (series dir "third_party"), after
+m150/ci/vendor-opus.sh has staged the v1.6.1 tree, before P4a.
+
+diff --git a/opus/BUILD.gn b/opus/BUILD.gn
+index 1b75504320..3aa8eec83a 100644
+--- a/opus/BUILD.gn
++++ b/opus/BUILD.gn
+@@ -20,6 +20,11 @@ config("opus_private_config") {
+     "OPUS_EXPORT=",
+     "ENABLE_HARDENING",
+ 
++    # Q-Audion (P4c): Chromium builds libopus without PACKAGE_VERSION, so
++    # opus_get_version_string() answers "libopus unknown". The m150 gates read
++    # this string to prove which libopus is inside the artifact.
++    "PACKAGE_VERSION=\"1.6.1\"",
++
+     # Prefer alloca() over variable length arrays which are often inefficient;
+     # the opus code will automatically handle this correctly per-platform.
+     "USE_ALLOCA",
+@@ -75,9 +80,12 @@ config("opus_private_config") {
+       # Some systems may have SSE4.1+ support.
+       "OPUS_X86_MAY_HAVE_SSE4_1",
+ 
+-      # At present libopus has no AVX functions so no sources are add for this,
+-      # if you see linker errors on AVX code the this flag is why.
+-      "OPUS_X86_MAY_HAVE_AVX",
++      # Some systems may have AVX2 support. libopus provides AVX2 kernels
++      # (celt_pitch_xcorr, silk_NSQ_del_dec, silk_inner_product_FLP) that are
++      # selected at runtime via RTCD; the actual sources are built in the
++      # ":opus_avx2" source_set below. MAY_HAVE (not PRESUME) so non-AVX2 CPUs
++      # fall back to SSE4.1/C at runtime.
++      "OPUS_X86_MAY_HAVE_AVX2",
+     ]
+   }
+ 
+@@ -158,7 +166,32 @@ if (use_opus_x86_optimization) {
+       cflags = [ "-msse4.1" ]
+     }
+   }
+-  # TODO(dalecurtis): If libopus ever adds AVX support, add an opus_avx block.
++
++  source_set("opus_avx2") {
++    sources = [
++      "src/celt/x86/pitch_avx.c",
++      "src/silk/float/x86/inner_product_FLP_avx2.c",
++      "src/silk/x86/NSQ_del_dec_avx2.c",
++    ]
++
++    configs -= [ "//build/config/compiler:chromium_code" ]
++    configs += [ "//build/config/compiler:no_chromium_code" ]
++    configs += [
++      ":opus_private_config",
++      ":opus_config",
++    ]
++
++    if (!is_win || is_clang) {
++      # Matches upstream DEFAULT_X86_AVX2_CFLAGS (configure.ac).
++      cflags = [
++        "-mavx",
++        "-mfma",
++        "-mavx2",
++      ]
++    } else {
++      cflags = [ "/arch:AVX2" ]
++    }
++  }
+ }
+ 
+ # Note: Do not add any defines or include_dirs to this target, those should all
+@@ -404,7 +437,10 @@ static_library("opus") {
+       "src/silk/x86/main_sse.h",
+       "src/silk/x86/x86_silk_map.c",
+     ]
+-    deps += [ ":opus_sse41" ]
++    deps += [
++      ":opus_avx2",
++      ":opus_sse41",
++    ]
+   }
+ 
+   if (use_opus_arm_optimization) {
+diff --git a/opus/src/celt/arch.h b/opus/src/celt/arch.h
+index 63b8ebe601..fdb460a54a 100644
+--- a/opus/src/celt/arch.h
++++ b/opus/src/celt/arch.h
+@@ -72,9 +72,11 @@ __attribute__((noreturn))
+ #endif
+ void celt_fatal(const char *str, const char *file, int line)
+ {
++#if !defined(CHROMIUM_NO_LOGGING)
+    fprintf (stderr, "Fatal (internal) error in %s, line %d: %s\n", file, line, str);
+ #if defined(_MSC_VER)
+    _set_abort_behavior( 0, _WRITE_ABORT_MSG);
++#endif
+ #endif
+    abort();
+ }
+diff --git a/opus/src/silk/x86/NSQ_del_dec_avx2.c b/opus/src/silk/x86/NSQ_del_dec_avx2.c
+index 02038fced6..8d1d0f9e1e 100644
+--- a/opus/src/silk/x86/NSQ_del_dec_avx2.c
++++ b/opus/src/silk/x86/NSQ_del_dec_avx2.c
+@@ -97,13 +97,6 @@ static OPUS_INLINE opus_int16 silk_sat16(opus_int32 num)
+     return num;
+ }
+ 
+-static OPUS_INLINE opus_int32 silk_sar_round_32(opus_int32 a, int bits)
+-{
+-    silk_assert(bits > 0 && bits < 31);
+-    a += 1 << (bits-1);
+-    return a >> bits;
+-}
+-
+ static OPUS_INLINE opus_int64 silk_sar_round_smulww(opus_int32 a, opus_int32 b, int bits)
+ {
+ #ifndef OPUS_CHECK_ASM
+@@ -135,7 +128,7 @@ static OPUS_INLINE opus_int32 silk_add_sat32(opus_int32 a, opus_int32 b)
+ static OPUS_INLINE __m128i silk_mm_srai_round_epi32(__m128i a, int bits)
+ {
+     silk_assert(bits > 0 && bits < 31);
+-    return _mm_srai_epi32(_mm_add_epi32(a, _mm_set1_epi32(1 << (bits - 1))), bits);
++    return _mm_srai_epi32(_mm_add_epi32(_mm_srai_epi32(a, bits - 1), _mm_set1_epi32(1)), 1);
+ }
+ 
+ /* add/subtract with output saturated */
+@@ -515,7 +508,7 @@ void silk_NSQ_del_dec_avx2(
+                         last_smple_idx = (last_smple_idx + DECISION_DELAY - 1) % DECISION_DELAY;
+                         psSample = &psDelDec.Samples[last_smple_idx];
+                         pulses[i - decisionDelay] =
+-                            (opus_int8)silk_sar_round_32(silk_select_winner(psSample->Q_Q10, Winner_selector), 10);
++                            (opus_int8)silk_RSHIFT_ROUND(silk_select_winner(psSample->Q_Q10, Winner_selector), 10);
+                         pxq[i - decisionDelay] =
+                             silk_sat16((opus_int32)silk_sar_round_smulww(silk_select_winner(psSample->Xq_Q14, Winner_selector), Gains_Q16[1], 14));
+                         NSQ->sLTP_shp_Q14[NSQ->sLTP_shp_buf_idx - decisionDelay + i] =
+@@ -564,7 +557,7 @@ void silk_NSQ_del_dec_avx2(
+         psSample = &psDelDec.Samples[last_smple_idx];
+ 
+         pulses[i - decisionDelay] =
+-            (opus_int8)silk_sar_round_32(silk_select_winner(psSample->Q_Q10, Winner_selector), 10);
++            (opus_int8)silk_RSHIFT_ROUND(silk_select_winner(psSample->Q_Q10, Winner_selector), 10);
+         pxq[i - decisionDelay] =
+             silk_sat16((opus_int32)silk_sar_round_smulww(silk_select_winner(psSample->Xq_Q14, Winner_selector), Gain_Q10, 8));
+         NSQ->sLTP_shp_Q14[NSQ->sLTP_shp_buf_idx - decisionDelay + i] =
+@@ -898,7 +891,7 @@ static OPUS_INLINE void silk_noise_shape_quantizer_del_dec_avx2(
+         if (subfr > 0 || i >= decisionDelay)
+         {
+             pulses[i - decisionDelay] =
+-                (opus_int8)silk_sar_round_32(silk_select_winner(psLastSample->Q_Q10, Winner_selector), 10);
++                (opus_int8)silk_RSHIFT_ROUND(silk_select_winner(psLastSample->Q_Q10, Winner_selector), 10);
+             xq[i - decisionDelay] =
+                 silk_sat16((opus_int32)silk_sar_round_smulww(silk_select_winner(psLastSample->Xq_Q14, Winner_selector), delayedGain_Q10[last_smple_idx], 8));
+             NSQ->sLTP_shp_Q14[NSQ->sLTP_shp_buf_idx - decisionDelay] =
+@@ -956,7 +949,7 @@ static OPUS_INLINE void silk_nsq_del_dec_scale_states_avx2(
+     silk_assert(inv_gain_Q31 != 0);
+ 
+     /* Scale input */
+-    inv_gain_Q26 = silk_sar_round_32(inv_gain_Q31, 5);
++    inv_gain_Q26 = silk_RSHIFT_ROUND(inv_gain_Q31, 5);
+     for (i = 0; i < psEncC->subfr_length; i+=4)
+     {
+         __m256i x = _mm256_cvtepi16_epi64(_mm_loadu_si64(&x16[i]));
+@@ -1066,7 +1059,7 @@ static OPUS_INLINE void silk_LPC_analysis_filter_avx2(
+         out32_Q12 = silk_SUB32_ovflw( silk_LSHIFT( (opus_int32)*in_ptr, 12 ), out32_Q12 );
+ 
+         /* Scale to Q0 */
+-        out32 = silk_sar_round_32(out32_Q12, 12);
++        out32 = silk_RSHIFT_ROUND(out32_Q12, 12);
+ 
+         /* Saturate output */
+         out[ i ] = silk_sat16(out32);
+diff --git a/opus/src/src/opus_encoder.c b/opus/src/src/opus_encoder.c
+index a74631fc24..ac60043904 100644
+--- a/opus/src/src/opus_encoder.c
++++ b/opus/src/src/opus_encoder.c
+@@ -2048,7 +2048,15 @@ static opus_int32 opus_encode_frame_native(OpusEncoder *st, const opus_res *pcm,
+         const opus_res *pcm_silk;
+ 
+         /* Distribute bits between SILK and CELT */
+-        total_bitRate = bits_to_bitrate(bits_target, st->Fs, frame_size);
++        /* Q-Audion (P4c): the bit budget handed to SILK as v1.5.2 computed it. v1.6
++           (f383ea82, "Simplify bitrate<->bits conversion code") turned this into the
++           exact bits_to_bitrate(); for 60 ms packets (16.67 frames/s, the integer
++           frame rate used here is 16) that is about 4% more than before, which leaves a
++           SILK-only 60 ms CBR packet with in-band FEC no room: the gain loop in
++           silk_encode_frame_FLP() then cuts the main layer (PESQ-WB 4.3 -> 1.6 at
++           32 kbit/s, wideband ceiling, FEC on). Identical to v1.6.1 for frame sizes that
++           are an integer number of frames per second. */
++        total_bitRate = 8*(bits_target/8)*(st->Fs/frame_size);
+         if( st->mode == MODE_HYBRID ) {
+             /* Base rate for SILK */
+             st->silk_mode.bitRate = compute_silk_rate_for_hybrid(total_bitRate,

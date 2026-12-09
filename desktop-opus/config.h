@@ -4,22 +4,19 @@
  * build does not run (same reasoning as the private qaudion-desktop repo's
  * native/opus/config.h, which this file is a derivative of).
  *
- * Pinned Opus source commit: 55513e81d8f606bd75d0ff773d2144e5f2a732f5
+ * Pinned Opus source: v1.6.1, commit 22244de5a79bd1d6d623c32e72bf1954b56235be
  * (https://github.com/xiph/opus, fetched by desktop-opus/fetch-opus-source.sh).
- * This is deliberately NOT the newest tagged release (v1.6.1) — it is the
- * EXACT commit the phone builds already use (m150/README.md's pin table,
- * `third_party/opus/src` = 55513e81d8f606bd75d0ff773d2144e5f2a732f5), so the
- * desktop addon this repo builds conceals and enhances audio identically to
- * Android/iOS instead of merely "also having OSCE" from a different revision
- * with possibly different model weights or codec behavior. If that pin ever
- * moves for the phones, this one should move with it — see
- * desktop-opus/PINS.md.
+ * This is the EXACT commit the phone builds use (m150/README.md's pin table:
+ * `third_party/opus/src` = 22244de5..., vendored by m150/ci/vendor-opus.sh),
+ * so the desktop addon this repo builds conceals and enhances audio
+ * identically to Android/iOS. If that pin ever moves for the phones, this one
+ * moves with it - see desktop-opus/PINS.md.
  */
 #ifndef QAUDION_OPUS_CONFIG_H
 #define QAUDION_OPUS_CONFIG_H
 
 #define CONFIG_H
-#define PACKAGE_VERSION "1.6-qaudion-osce-55513e8"
+#define PACKAGE_VERSION "1.6.1"
 
 #define HAVE_LRINTF 1
 #define HAVE_LRINT 1
@@ -60,9 +57,17 @@
  * (configure.ac --enable-osce; CMakeLists.txt OPUS_OSCE), matched exactly to
  * the phone build's own patch (m150/patches/P4a-opus-dnn-osce-build.patch),
  * which is also where DISABLE_DEBUG_FLOAT below is explained. No OSCE-BWE:
- * per P4a's own verification, opus upstream 55513e81 has no bbwenet_* symbol
- * yet, and the pinned model tarball does not contain one either. */
+ * libopus 1.6 adds a blind bandwidth extension to OSCE that is only used after
+ * OPUS_SET_OSCE_BWE(1) (this addon never sends it), so DISABLE_BBWENET (below)
+ * leaves the bbwenet network and its weights out, like the phone build. */
 #define ENABLE_OSCE 1
+
+/* OSCE-BWE (libopus 1.6): ENABLE_OSCE_BWE is NOT defined, so the decoder never
+ * extends the band (it would need OPUS_SET_OSCE_BWE(1), which nothing here
+ * sends). The bbwenet network itself IS compiled (dnn/bbwenet_data.c + its
+ * weights, see fetch-opus-dnn-weights.sh): upstream's DISABLE_BBWENET leaves
+ * osce_structs.h with an empty struct (OSCEBWEState), which MSVC rejects
+ * (C2016), and the phone builds (clang) accept. Dead weight on a desktop. */
 
 /* Without this, every dnn/*_data.c ALSO compiles a float copy of each int8
  * weight matrix and nnet.c runs the float "debug" inference path: ~4x the

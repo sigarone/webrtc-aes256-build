@@ -1,10 +1,9 @@
 third_party/opus/BUILD.gn: compile in deep PLC (FARGAN/LPCNet-lite) and
 OSCE (LACE/NoLACE, no BWE), arm64 and x64.
 
-Chromium's `src/third_party/opus` already vendors every .c/.h file this
-needs (verified against the real, exact revision webrtc's own DEPS pins for
-src/third_party - see "Verified" below); it just never compiles them,
-because Chromium's own use of libopus never asked for deep PLC or SILK
+third_party/opus/src is xiph/opus v1.6.1 here (m150/ci/vendor-opus.sh, P4c);
+it vendors every .c/.h file this needs, but Chromium never compiles them,
+because its own use of libopus never asked for deep PLC or SILK
 enhancement. This patch only adds `sources` entries, `include_dirs` and
 `defines`; it does not touch, remove or reorder anything already there.
 
@@ -72,46 +71,6 @@ is the only patch in the series that does.
 Touches: third_party/opus/BUILD.gn only (path `opus/BUILD.gn` relative to
 src/third_party).
 
-Verified: unlike P8/P4b/P5, I could not reach chromium.googlesource.com
-directly from this sandbox for most of this session (persistent 503s on
-every subdomain, including from the owner's own build VPS, so this
-looks like an upstream outage rather than a local restriction) - `git
-apply --check`/symbol-checking this patch therefore first went through
-guesswork based on the plan's own Appendix A. I then found that the VPS
-*can* reach chromium.googlesource.com's git-over-HTTP endpoint even though
-its web/gitiles browsing endpoint (the one `?format=TEXT` URLs use) 503s,
-and used `git fetch --filter=blob:none --depth 1` + a sparse checkout of
-`opus/` from `https://chromium.googlesource.com/chromium/src/third_party`
-at `7c92732938de0ef7e28f5da231994723f938f407` - the exact commit
-webrtc-sdk/webrtc's own DEPS pins for `src/third_party` at
-ba469aa2093ba950066258ca0a59a6fbd1295582 (DEPS line 88-89, read from the
-GitHub mirror). That gave me the real, current third_party/opus/BUILD.gn
-(sha256 152fdf2929b24444643c9bc91471ecd6b927792c63df8c770c9d3aa5cb0e1c62)
-and README.chromium (confirms "Revision: 55513e81d8f606bd75d0ff773d2144e
-5f2a732f5", i.e. the opus upstream commit the plan's "55513e81" refers to),
-and a full `git ls-tree` of third_party/opus/src/dnn confirming every
-source file this patch references exists there already (and that no
-*_data.[ch] or bbwenet file of any kind does). `git apply --check` and a
-real apply of the diff above are clean against that exact file, and the
-resulting file is byte-identical (modulo CRLF from a Windows git checkout)
-to the one I hand-edited. The plan's own line-number references for this
-file (arm block ending ~:107, arm sources block ending ~:410-435) matched
-what I found almost exactly, which is a good sign the plan's original
-research (done with real access before that scratch dir was deleted) was
-accurate here too.
-
-Not verified: `clang -fsyntax-only` on the newly-referenced dnn/*.c files
-themselves (P4a only changes BUILD.gn, not any .c/.h content, so this is a
-build-graph change, not a source change - the actual compile would need
-the *_data.[ch] weight files the pipeline extracts, which I have locally
-from the same tarball but did not attempt to cross-compile against). I did
-grep the three logic files' own #includes (osce.c, osce_features.c,
-nndsp.c all just want arch.h/config.h/float_cast.h/os_support.h/pitch.h/
-stack_alloc.h from src/celt - already in include_dirs - and freq.h/nndsp.h/
-nnet.h/osce.h/osce_features.h from src/dnn, which this patch adds to
-include_dirs) so nothing in the sources list should be missing an include
-path.
-
 Security review, stage 3: added DISABLE_DEBUG_FLOAT next to
 ENABLE_DEEP_PLC/ENABLE_OSCE. All three upstream build systems define it by
 default (configure.ac, CMakeLists.txt OPUS_DNN_FLOAT_DEBUG=OFF, meson
@@ -146,8 +105,33 @@ x64 differences, all checked against xiph/opus@55513e81's dnn/x86/*:
   dnn/*.c; the Linux x64 job of test-m150-patches.yml and the Windows job of
   build-m150-windows.yml are the checks.
 
+Rebased for libopus v1.6.1 (was 55513e81, v1.5.2-84), same scope. The OSCE-BWE
+and weights paragraphs above describe the old revision where noted; the
+current state is:
+- OSCE_BWE: v1.6 adds a blind bandwidth extension (dnn/bbwenet_data.c, the
+  OSCE_BWE code in silk/dec_API.c and dnn/osce*.c) that upstream's build
+  systems enable together with --enable-osce. It is left out here
+  (ENABLE_OSCE_BWE not defined, DISABLE_BBWENET defined - upstream's own
+  switch in dnn/osce.c and dnn/osce_structs.h - and bbwenet_data.c not
+  compiled): it runs only if the decoder is told OPUS_SET_OSCE_BWE(1) and a
+  wideband SILK-only packet is decoded at 48 kHz; WebRTC never makes that
+  call. Compiling it would add the bbwenet network and weights (the largest
+  of the OSCE models) to every artifact for no use. If it is ever wanted:
+  drop DISABLE_BBWENET, define ENABLE_OSCE_BWE, add dnn/bbwenet_data.c, add
+  dnn/bbwenet_data.[ch] to ALLOWED_MEMBERS in m150/fetch-opus-dnn-weights.sh,
+  expose the ctl.
+- Weights: the v1.6.1 tarball (sha256 a5177ec6...013e, from the release's
+  dnn/download_model.sh) carries retrained LACE/NoLACE/FARGAN/PLC/PitchDNN
+  arrays; the same file names are extracted (m150/fetch-opus-dnn-weights.sh).
+- arm64: same DNN source list and defines, dnn/arm is identical to 55513e81.
+- x64: P4c's BUILD.gn defines OPUS_X86_MAY_HAVE_AVX2 (Chromium's v1.6.1 file),
+  so dnn/x86/x86_dnn_map.c now names compute_*_avx2 in its dispatch tables:
+  dnn/x86/nnet_avx2.c is added to Chromium's opus_avx2 source_set (compiled
+  with -mavx2 -mfma, chosen at run time by RTCD). Before, AVX2 slots fell back
+  to the C kernels.
+
 diff --git a/opus/BUILD.gn b/opus/BUILD.gn
-index 1b75504..fd14700 100644
+index 3aa8eec83a..b3c8ce92cb 100644
 --- a/opus/BUILD.gn
 +++ b/opus/BUILD.gn
 @@ -10,8 +10,25 @@ use_opus_arm_optimization = current_cpu == "arm" || current_cpu == "arm64"
@@ -176,7 +160,7 @@ index 1b75504..fd14700 100644
  }
  
  config("opus_private_config") {
-@@ -32,6 +49,7 @@ config("opus_private_config") {
+@@ -37,6 +54,7 @@ config("opus_private_config") {
      "src/silk",
      "src/silk/fixed",
      "src/silk/float",
@@ -184,17 +168,22 @@ index 1b75504..fd14700 100644
    ]
  
    cflags = []
-@@ -105,6 +123,32 @@ config("opus_private_config") {
+@@ -113,6 +131,38 @@ config("opus_private_config") {
        defines += [ "OPUS_ARM_PRESUME_AARCH64_NEON_INTR" ]
      }
    }
 +
 +  if (use_qaudion_dnn) {
 +    # Q-Audion (M150 hardening, P4a): deep PLC (FARGAN + the LPCNet-lite
-+    # pieces it needs) and OSCE (LACE/NoLACE only - no OSCE_BWE: osce.c /
-+    # osce_features.c at this exact revision (opus upstream 55513e81, per
-+    # third_party/opus/README.chromium) have no bbwenet_* symbol at all, and
-+    # the pinned model tarball (sha256 160753e9...35e58) has no bbwenet data).
++    # pieces it needs) and OSCE (LACE/NoLACE). The blind bandwidth extension
++    # that libopus v1.6.1 (third_party/opus/README.chromium) adds to OSCE is
++    # left out: ENABLE_OSCE_BWE is not defined (upstream's build systems define
++    # it together with ENABLE_OSCE) and DISABLE_BBWENET (upstream's own switch
++    # in dnn/osce.c and dnn/osce_structs.h) drops the bbwenet network and its
++    # weights. It would only run if the decoder were asked for it with
++    # OPUS_SET_OSCE_BWE(1) and decoded a wideband SILK-only packet at 48 kHz;
++    # WebRTC never makes that call, so it would be dead weight in the
++    # artifact (bbwenet is the largest of the OSCE models).
 +    # Scope: arm64 (Android arm64-v8a, iOS device + simulator) and x64
 +    # (desktop). Macro names are xiph/opus's own (configure.ac:
 +    # --enable-deep-plc/--enable-osce; CMakeLists.txt: OPUS_OSCE).
@@ -211,13 +200,14 @@ index 1b75504..fd14700 100644
 +    defines += [
 +      "ENABLE_DEEP_PLC",
 +      "ENABLE_OSCE",
++      "DISABLE_BBWENET",
 +      "DISABLE_DEBUG_FLOAT",
 +    ]
 +  }
  }
  
  config("opus_test_config") {
-@@ -147,6 +191,12 @@ if (use_opus_x86_optimization) {
+@@ -155,6 +205,12 @@ if (use_opus_x86_optimization) {
        "src/silk/x86/VQ_WMat_EC_sse4_1.c",
      ]
  
@@ -230,7 +220,19 @@ index 1b75504..fd14700 100644
      configs -= [ "//build/config/compiler:chromium_code" ]
      configs += [ "//build/config/compiler:no_chromium_code" ]
      configs += [
-@@ -432,6 +482,55 @@ static_library("opus") {
+@@ -174,6 +230,11 @@ if (use_opus_x86_optimization) {
+       "src/silk/x86/NSQ_del_dec_avx2.c",
+     ]
+ 
++    # Q-Audion (P4a): AVX2 kernels of the deep-PLC/OSCE neural nets (x64).
++    if (use_qaudion_dnn) {
++      sources += [ "src/dnn/x86/nnet_avx2.c" ]
++    }
++
+     configs -= [ "//build/config/compiler:chromium_code" ]
+     configs += [ "//build/config/compiler:no_chromium_code" ]
+     configs += [
+@@ -468,6 +529,56 @@ static_library("opus") {
        "src/silk/arm/macros_armv5e.h",
      ]
    }
@@ -238,9 +240,9 @@ index 1b75504..fd14700 100644
 +  if (use_qaudion_dnn) {
 +    sources += [
 +      # Deep PLC: FARGAN + the LPCNet-lite pieces it needs. File list is
-+      # xiph/opus's own DEEP_PLC_SOURCES (lpcnet_sources.mk); every file
-+      # below is already vendored at this revision (opus upstream
-+      # 55513e81), just not referenced by this BUILD.gn yet.
++      # xiph/opus's own DEEP_PLC_SOURCES (lpcnet_sources.mk, v1.6.1); every
++      # file below is vendored with the Opus source, just not referenced by
++      # Chromium's BUILD.gn.
 +      "src/dnn/burg.c",
 +      "src/dnn/freq.c",
 +      "src/dnn/fargan.c",
@@ -256,10 +258,9 @@ index 1b75504..fd14700 100644
 +      "src/dnn/pitchdnn_data.c",
 +
 +      # OSCE: LACE/NoLACE only, no OSCE_BWE (see opus_private_config above).
-+      # File list is xiph/opus's own OSCE_SOURCES (lpcnet_sources.mk) minus
-+      # dnn/bbwenet_data.c, which is neither referenced by osce.c /
-+      # osce_features.c at this revision nor present in the pinned model
-+      # tarball.
++      # File list is xiph/opus's own OSCE_SOURCES (lpcnet_sources.mk, v1.6.1)
++      # minus dnn/bbwenet_data.c, which only the bbwenet code refers to
++      # (DISABLE_BBWENET).
 +      "src/dnn/osce.c",
 +      "src/dnn/osce_features.c",
 +      "src/dnn/nndsp.c",
@@ -272,8 +273,10 @@ index 1b75504..fd14700 100644
 +  # dotprod dispatch (single ABI, per the owner's decision). x64: Chromium
 +  # builds opus with RTCD (OPUS_HAVE_RTCD, SSE2 presumed, SSE4.1 optional), so
 +  # dnn/x86/dnn_x86.h dispatches through DNN_COMPUTE_*_IMPL, defined in
-+  # x86_dnn_map.c; the SSE4.1 kernels are in the opus_sse41 source_set above,
-+  # and AVX2 falls back to the C kernels (OPUS_X86_MAY_HAVE_AVX2 is not set).
++  # x86_dnn_map.c; the SSE4.1 kernels are in the opus_sse41 source_set above
++  # and the AVX2 kernels (nnet_avx2.c) in opus_avx2: P4c defines
++  # OPUS_X86_MAY_HAVE_AVX2 (Chromium's v1.6.1 BUILD.gn), so the dispatch table
++  # names compute_*_avx2 and that file must be linked. Selected at run time.
 +  if (current_cpu == "arm64") {
 +    sources += [ "src/dnn/arm/nnet_neon.c" ]
 +  }

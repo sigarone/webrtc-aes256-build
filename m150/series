@@ -14,8 +14,12 @@
 # (Opus deep-PLC/OSCE build), P4b (deep PLC + decoder complexity), P5
 # (FEC floor + encoder complexity). P8 first: P4b, P5, P6 and P7 all use it.
 . P8-qaudion-runtime-api.patch
+# P4c: libopus v1.6.1 on top of m150/ci/vendor-opus.sh's tree (Chromium's own
+# v1.6.1 BUILD.gn changes and local fixes, PACKAGE_VERSION); P4a builds on it.
+third_party P4c-opus-161-chromium.patch
 third_party P4a-opus-dnn-osce-build.patch
 . P4b-opus-deep-plc-osce.patch
+. P4d-opus-version-report.patch
 . P5-opus-fec-floor-complexity.patch
 #
 # Crypto author again: transport hardening, applied last because it is the

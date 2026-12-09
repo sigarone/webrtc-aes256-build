@@ -1,4 +1,4 @@
-// Node-API binding over the vendored libopus (xiph/opus @ 55513e81, see
+// Node-API binding over the vendored libopus (xiph/opus @ 22244de5, v1.6.1, see
 // PINS.md), built WITH deep PLC (FARGAN) AND OSCE (LACE/NoLACE).
 //
 // This file is a derivative of qaudion-desktop's private

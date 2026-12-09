@@ -2,45 +2,42 @@
 
 | What | Value |
 |---|---|
-| `xiph/opus` source commit | `55513e81d8f606bd75d0ff773d2144e5f2a732f5` |
-| Opus DNN weights tarball | `https://media.xiph.org/opus/models/opus_data-160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58.tar.gz` |
-| Opus DNN weights sha256 | `160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58` |
+| `xiph/opus` source commit | `22244de5a79bd1d6d623c32e72bf1954b56235be` (tag `v1.6.1`) |
+| Opus DNN weights tarball | `https://media.xiph.org/opus/models/opus_data-a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e.tar.gz` |
+| Opus DNN weights sha256 | `a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e` |
 
-## Why this exact commit, not the newest tagged release (v1.6.1)
+## Why this exact commit (v1.6.1)
 
-Verified live from the GitHub API (2026-09-29): `xiph/opus` tag `v1.6.1` resolves
-to commit `22244de5a79bd1d6d623c32e72bf1954b56235be`, and its
-`dnn/download_model.sh` pins a *different* weights sha256
-(`a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e`) than the
-one this addon uses. Both are legitimate upstream pins for their own revision,
-but the owner's actual goal ("desktop aligned on audio quality too") is
-served by matching **the phones**, not by picking whatever the newest tag
-happens to be:
+The pin is the release `v1.6.1` of `xiph/opus`: tag `v1.6.1` resolves to commit
+`22244de5a79bd1d6d623c32e72bf1954b56235be`, and the release's `autogen.sh`
+passes the weights sha256 above to `dnn/download_model.sh`. It is the same
+commit and the same weights the phone builds use (`m150/README.md` pin table;
+`m150/ci/vendor-opus.sh` puts that commit into `third_party/opus/src`), so the
+desktop's deep-PLC and OSCE behaviour (model version, codec fixes, LACE and
+NoLACE revisions) cannot drift from what Android and iOS run. Until
+2026-12-09 both used `55513e81` (v1.5.2-84) with the `160753e9...` weights.
 
-`m150/README.md` (this same repo, already CI-proven building both Android
-variants) pins `third_party/opus/src` to exactly
-`55513e81d8f606bd75d0ff773d2144e5f2a732f5` with the `160753e9…` weights
-tarball, verified there live on 2026-09-28. Using a different Opus
-commit for desktop would mean desktop's deep-PLC/OSCE behavior — model
-version, any bug fixes either side of that commit, LACE vs NoLACE
-architecture revisions — could subtly diverge from what Android/iOS
-actually run, which is the opposite of "aligned." So desktop-opus
-deliberately reuses m150's exact pin instead of independently resolving
-"newest release with OSCE."
+Verified on 2026-12-09:
+- `git rev-parse v1.6.1^{commit}` in a clone of `https://github.com/xiph/opus`
+  gives `22244de5a79bd1d6d623c32e72bf1954b56235be`; `55513e81` is its ancestor.
+- The weights tarball was downloaded in full (134,674,421 bytes) and its
+  sha256 matched `a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e`.
+  Its members include every file of `fetch-opus-dnn-weights.sh`'s
+  `ALLOWED_MEMBERS`, plus the DRED/lossgen files and the `.pth` checkpoints the
+  script does not extract, plus `dnn/bbwenet_data.[ch]` (see below).
+- The library source lists of 1.6 are those of `55513e81` except
+  `dnn/bbwenet_data.c` (`lpcnet_sources.mk`); `binding.gyp` was compiled and
+  linked against the v1.6.1 tree with this directory's `config.h` and the new
+  weights.
 
-Re-verified independently in this session:
-- `GET https://api.github.com/repos/xiph/opus/commits/55513e81d8f606bd75d0ff773d2144e5f2a732f5` → `200` (commit exists on the official mirror).
-- `dnn/osce.h` at that commit declares the real, exported `osce_enhance_frame` /
-  `osce_load_models` / `osce_reset` API and `OSCE_METHOD_LACE` /
-  `OSCE_METHOD_NOLACE` — matches what `desktop-opus/check-symbols.mjs` gates on.
-- The weights tarball above was downloaded in full and its sha256 matched
-  `160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58` byte for
-  byte; its member list is exactly `fetch-opus-dnn-weights.sh`'s
-  `ALLOWED_MEMBERS` plus DRED/lossgen files that script deliberately does not
-  extract (DRED is off — see that script's own comment) and the `.pth`
-  PyTorch checkpoints the C arrays were generated from (also not extracted).
-- No `bbwenet_*` member exists in that tarball, confirming P4a's own note
-  that OSCE-BWE does not exist at this Opus revision.
+One local fix: `fetch-opus-source.sh` restores the v1.5.2 SILK bit budget in `src/opus_encoder.c` (the same line as `m150/patches/P4c`; upstream f383ea82 made SILK-only 60 ms CBR packets with FEC worse, PESQ-WB up to -0.8), failing if the line is not found exactly once.
+
+What 1.6 adds that this addon does not use: OSCE-BWE (a blind bandwidth extension
+that only runs after `OPUS_SET_OSCE_BWE(1)`, which nothing here sends) -
+`ENABLE_OSCE_BWE` is not defined. Unlike the phone build (`m150/patches/P4a`,
+`DISABLE_BBWENET`), the addon compiles the bbwenet network and extracts its
+weights: with `DISABLE_BBWENET`, `dnn/osce_structs.h` has an empty struct that
+MSVC rejects (C2016; the first osce-2 build failed on it). DRED and QEXT stay off.
 
 ## Source-file provenance (why nothing here was copied from a private repo)
 

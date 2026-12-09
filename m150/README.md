@@ -58,9 +58,9 @@ source author ever moves `webrtc_ref`)
 |---|---|
 | `webrtc-sdk/webrtc` (m150_release) | `a6e44487fb2a1bf9d6e741fe25cb21d21d478215` |
 | `third_party/boringssl/src` | `f91f1447397c6719f9774dfb8e67329378e1f3d3` |
-| `third_party/opus/src` | `55513e81d8f606bd75d0ff773d2144e5f2a732f5` |
-| Opus DNN weights tarball | `https://media.xiph.org/opus/models/opus_data-160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58.tar.gz` |
-| Opus DNN weights sha256 | `160753e983198f29f1aae67c54caa0e30bd90f1ce916a52f15bdad2df8e35e58` (verified live 2026-09-28 by downloading the tarball into a local scratch directory and running `sha256sum` - exact match; the hash is also the tarball's own file-name suffix, i.e. self-describing per upstream `dnn/download_model.sh`) |
+| `third_party/opus/src` | `22244de5a79bd1d6d623c32e72bf1954b56235be` (xiph/opus v1.6.1; the copy inside the pinned `third_party` is the 55513e81 snapshot and is replaced by `m150/ci/vendor-opus.sh`, see below) |
+| Opus DNN weights tarball | `https://media.xiph.org/opus/models/opus_data-a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e.tar.gz` |
+| Opus DNN weights sha256 | `a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e` (the string v1.6.1's `autogen.sh` passes to `dnn/download_model.sh`; verified 2026-12-09 by downloading the 134,674,421-byte tarball and running `sha256sum`: exact match) |
 | depot_tools | **NOT YET PINNED** - see "Open items" |
 
 These three constants (webrtc/boringssl/opus SHAs) are duplicated in
@@ -68,6 +68,39 @@ These three constants (webrtc/boringssl/opus SHAs) are duplicated in
 include mechanism across both without adding a build-time dependency). If the
 source author re-pins `webrtc_ref`, update all three together plus this
 table.
+
+### libopus v1.6.1 (since dplc-17)
+
+The `third_party` revision that webrtc's DEPS pins carries Chromium's copy of
+Opus at 55513e81 (v1.5.2-84, `README.chromium` there says so, and
+`m150/ci/sync.sh` still checks it: it is the base `P4c` is written against).
+Chromium moved its own copy to v1.6.1 later (third_party 2a9d2052) but no
+longer carries `dnn/`, which deep PLC and OSCE need, so the source is taken
+from upstream instead:
+
+1. `m150/ci/vendor-opus.sh` (called by `sync.sh`, before anything is patched)
+   clones tag v1.6.1 of xiph/opus, requires the commit to be exactly
+   `22244de5...` (full 40-hex compare), replaces `third_party/opus/src` with it
+   (no training code, docs or CI files), writes `m150/opus/README.chromium`
+   over `third_party/opus/README.chromium` and stages everything, so
+   `apply-series.sh`'s dry run sees it.
+2. `P4c-opus-161-chromium.patch`: what Chromium itself keeps on top of
+   v1.6.1 (no assertion messages in official builds; AVX2 rounding-shift
+   overflow fix) and its v1.6.1 `BUILD.gn` (run-time detected AVX2), plus
+   `PACKAGE_VERSION="1.6.1"` so `opus_get_version_string()` answers
+   `libopus 1.6.1` (Chromium's own build answers `libopus unknown`).
+3. `P4a` (deep PLC + OSCE) on top, `fetch-opus-dnn-weights.sh` with the new
+   tarball, and gate **G11** (`libopus 1.6.1` present, `libopus unknown`
+   absent, one LACE and one NoLACE weight name present, no `bbwenet_`).
+
+Features of 1.6, decided one by one: OSCE LACE/NoLACE and deep PLC stay on
+(arm64 and x64); OSCE-BWE (new in 1.6: WB to FB blind extension, only runs after
+`OPUS_SET_OSCE_BWE(1)`, which WebRTC never sends) is left out
+(`DISABLE_BBWENET`, no `ENABLE_OSCE_BWE`); DRED and QEXT stay off.
+The library source lists of 1.6 are the same as 55513e81 except
+`dnn/bbwenet_data.c`; the x64 desktop build gains the AVX2 kernels
+(`dnn/x86/nnet_avx2.c` among them) because Chromium's v1.6.1 `BUILD.gn` defines
+`OPUS_X86_MAY_HAVE_AVX2`.
 
 ### Re-deriving the pins
 ```sh

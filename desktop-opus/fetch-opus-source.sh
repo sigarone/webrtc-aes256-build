@@ -22,7 +22,7 @@ set -eu
 # EXACT commit the phone builds (m150/README.md pin table) already use, not
 # just "a" tagged release, so desktop's OSCE behavior matches Android/iOS
 # instead of merely also having OSCE from a possibly-different revision).
-DEFAULT_OPUS_COMMIT="55513e81d8f606bd75d0ff773d2144e5f2a732f5"
+DEFAULT_OPUS_COMMIT="22244de5a79bd1d6d623c32e72bf1954b56235be"  # xiph/opus v1.6.1
 
 usage() { echo "usage: $0 <dest> [commit]" >&2; exit 2; }
 [ $# -ge 1 ] && [ $# -le 2 ] || usage
@@ -78,6 +78,16 @@ for f in dnn/osce.c dnn/osce_features.c dnn/nndsp.c dnn/osce.h autogen.sh; do
   [ -f "$SRC_DIR/$f" ] || { echo "::error::fetch-opus-source: expected file '$f' missing from the fetched tree - wrong commit or upstream layout changed?" >&2; exit 1; }
 done
 
+# Q-Audion fix, the same as m150/patches/P4c-opus-161-chromium.patch: libopus v1.6
+# (f383ea82) hands SILK the exact bit budget; for 60 ms packets that is ~4% more than
+# v1.5.2 did and a SILK-only CBR packet with in-band FEC then loses quality (PESQ-WB
+# up to -0.8). Restore the v1.5.2 computation. Exact-line match, fails if upstream moved.
+ENC="$SRC_DIR/src/opus_encoder.c"
+OLD_LINE='total_bitRate = bits_to_bitrate(bits_target, st->Fs, frame_size);'
+[ "$(grep -c -F "$OLD_LINE" "$ENC")" = 1 ] || { echo "::error::fetch-opus-source: the SILK bit-budget line was not found exactly once in opus_encoder.c (wrong commit?)" >&2; exit 1; }
+sed -i.bak 's|total_bitRate = bits_to_bitrate(bits_target, st->Fs, frame_size);|total_bitRate = 8*(bits_target/8)*(st->Fs/frame_size);|' "$ENC"
+rm -f "$ENC.bak"
+grep -q -F 'total_bitRate = 8*(bits_target/8)*(st->Fs/frame_size);' "$ENC" || { echo "::error::fetch-opus-source: SILK bit-budget fix not applied" >&2; exit 1; }
 mv "$SRC_DIR" "$DEST/opus"
 echo "fetch-opus-source: ok (commit $OPUS_COMMIT -> $DEST/opus)"
 echo "::endgroup::"

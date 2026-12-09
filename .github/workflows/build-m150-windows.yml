@@ -435,6 +435,6 @@ jobs:
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "M150 Windows x64 static library (webrtc.lib, clang-cl, strict transport) + libcxx.lib (libc++ runtime objects) + public headers incl. libc++ + build-flags.json, source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@55513e81. Gates G1-G9, tests T1-T11 and the out-of-tree consumer link smoke passed on Windows. See BUILDINFO.json, PINS.txt, build-flags.json and the build-provenance attestation." \
+            --notes "M150 Windows x64 static library (webrtc.lib, clang-cl, strict transport) + libcxx.lib (libc++ runtime objects) + public headers incl. libc++ + build-flags.json, source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@22244de5 (v1.6.1). Gates G1-G9, tests T1-T11 and the out-of-tree consumer link smoke passed on Windows. See BUILDINFO.json, PINS.txt, build-flags.json and the build-provenance attestation." \
             out/* \
             || echo "::warning::GITHUB_TOKEN could not create release $TAG (HTTP 403 seen 2026-09-29). The artifact is attested and sha256-verified; the maintainer publishes it from this run with a personal token."
