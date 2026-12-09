@@ -202,3 +202,161 @@ TEST_F(QaudionOpusBandLimit, ACapInTheMiddleOfACallTakesHoldAndCanBeLifted) {
   }
   EXPECT_TRUE(left_narrowband);
 }
+
+// ---------------------------------------------------------------------------
+// T22 (P19, the loss-protection policy "sw3" through the real encoder).
+//
+// What they pin: with the policy on (the default) the packet loss hint the
+// encoder gives libopus is 0 on a clean call and 3 once the reported loss is
+// high, with the 2/4 % hysteresis; with it off the floor and the 20 %
+// ceiling of P5 apply as before; a change of the switch in the middle of a
+// call is picked up on the next frame; the number of hint changes is
+// counted. The state the tests touch is process-wide: each test restores it.
+
+class QaudionOpusLossPolicy : public ::testing::Test {
+ protected:
+  QaudionOpusLossPolicy()
+      : saved_sw3_(qaudion::OpusLossPolicySw3()),
+        saved_floor_(qaudion::OpusMinPacketLossPercent()) {
+    qaudion::SetOpusMinPacketLossPercent(10);
+  }
+  ~QaudionOpusLossPolicy() override {
+    qaudion::SetOpusLossPolicySw3(saved_sw3_);
+    qaudion::SetOpusMinPacketLossPercent(saved_floor_);
+  }
+
+  std::unique_ptr<AudioEncoderOpusImpl> MakeWireEncoder() {
+    AudioEncoderOpusConfig config;
+    config.frame_size_ms = 60;
+    config.sample_rate_hz = 48000;
+    config.num_channels = 1;
+    config.application = AudioEncoderOpusConfig::ApplicationMode::kVoip;
+    config.bitrate_bps = 32000;
+    config.cbr_enabled = true;
+    config.fec_enabled = true;
+    config.dtx_enabled = false;
+    config.supported_frame_lengths_ms.push_back(60);
+    return std::make_unique<AudioEncoderOpusImpl>(
+        CreateTestEnvironment({.time = &time_controller_}), std::move(config),
+        kDefaultOpusPayloadType);
+  }
+
+  // One 10 ms block of silence through Encode(): EncodeImpl() runs, which is
+  // where a changed switch is picked up.
+  void EncodeOneBlock(AudioEncoderOpusImpl& encoder) {
+    const std::vector<int16_t> audio(480, 0);
+    Buffer encoded;
+    encoder.Encode(rtp_timestamp_, std::span<const int16_t>(audio), &encoded);
+    rtp_timestamp_ += audio.size();
+  }
+
+  GlobalSimulatedTimeController time_controller_{
+      Timestamp::Micros(kInitialTimeUs)};
+
+ private:
+  const bool saved_sw3_;
+  const int saved_floor_;
+  uint32_t rtp_timestamp_ = 0;
+};
+
+TEST_F(QaudionOpusLossPolicy, ACleanCallStartsAndStaysWithoutLossProtection) {
+  qaudion::SetOpusLossPolicySw3(true);
+  auto encoder = MakeWireEncoder();
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.0f);
+  for (float loss : {0.0f, 0.0f, 0.005f, 0.01f, 0.039f, 0.0f}) {
+    encoder->OnReceivedUplinkPacketLossFraction(loss);
+    EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.0f) << loss;
+  }
+  EXPECT_EQ(encoder->qaudion_loss_hint_changes(), 0);
+  EXPECT_EQ(encoder->qaudion_loss_reports(), 6);
+}
+
+TEST_F(QaudionOpusLossPolicy, HighLossSwitchesTheHintToThree) {
+  qaudion::SetOpusLossPolicySw3(true);
+  auto encoder = MakeWireEncoder();
+  encoder->OnReceivedUplinkPacketLossFraction(0.05f);
+  EXPECT_NEAR(encoder->packet_loss_rate(), 0.03f, 1e-6);
+  encoder->OnReceivedUplinkPacketLossFraction(0.15f);
+  EXPECT_NEAR(encoder->packet_loss_rate(), 0.03f, 1e-6);  // 3, not more
+  EXPECT_EQ(encoder->qaudion_loss_hint_changes(), 1);
+}
+
+TEST_F(QaudionOpusLossPolicy, TheHintReleasesOnlyBelowTwoPercentAndIsCounted) {
+  qaudion::SetOpusLossPolicySw3(true);
+  auto encoder = MakeWireEncoder();
+  encoder->OnReceivedUplinkPacketLossFraction(0.05f);
+  for (int i = 1; i <= 5; ++i) {
+    encoder->OnReceivedUplinkPacketLossFraction(0.0f);
+    EXPECT_NEAR(encoder->packet_loss_rate(), 0.03f, 1e-6) << "clean " << i;
+  }
+  encoder->OnReceivedUplinkPacketLossFraction(0.0f);
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.0f);
+  EXPECT_EQ(encoder->qaudion_loss_hint_changes(), 2);  // 0 -> 3 -> 0
+}
+
+TEST_F(QaudionOpusLossPolicy, WithThePolicyOffTheFloorAndTheCeilingApply) {
+  qaudion::SetOpusLossPolicySw3(false);
+  auto encoder = MakeWireEncoder();
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.1f);
+  encoder->OnReceivedUplinkPacketLossFraction(0.0f);
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.1f);  // the floor holds
+  encoder->OnReceivedUplinkPacketLossFraction(0.5f);
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.2f);  // the ceiling holds
+}
+
+TEST_F(QaudionOpusLossPolicy, TheRuntimeFloorStillWorksWhilePolicyIsOff) {
+  qaudion::SetOpusLossPolicySw3(false);
+  qaudion::SetOpusMinPacketLossPercent(0);
+  auto encoder = MakeWireEncoder();
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.0f);
+  qaudion::SetOpusMinPacketLossPercent(15);
+  EncodeOneBlock(*encoder);
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.15f);
+}
+
+TEST_F(QaudionOpusLossPolicy, ASwitchChangeInTheMiddleOfACallIsPickedUp) {
+  qaudion::SetOpusLossPolicySw3(true);
+  auto encoder = MakeWireEncoder();
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.0f);
+  qaudion::SetOpusLossPolicySw3(false);
+  EncodeOneBlock(*encoder);
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.1f);
+  qaudion::SetOpusLossPolicySw3(true);
+  EncodeOneBlock(*encoder);
+  EXPECT_FLOAT_EQ(encoder->packet_loss_rate(), 0.0f);
+}
+
+TEST_F(QaudionOpusLossPolicy, ThePolicySeesTheReportsWhileItIsOff) {
+  qaudion::SetOpusLossPolicySw3(false);
+  auto encoder = MakeWireEncoder();
+  encoder->OnReceivedUplinkPacketLossFraction(0.08f);
+  qaudion::SetOpusLossPolicySw3(true);
+  EncodeOneBlock(*encoder);
+  EXPECT_NEAR(encoder->packet_loss_rate(), 0.03f, 1e-6);
+}
+
+TEST_F(QaudionOpusLossPolicy, BitrateAndPacketSizeAreNotTouched) {
+  qaudion::SetOpusLossPolicySw3(true);
+  auto encoder = MakeWireEncoder();
+  Buffer encoded;
+  size_t bytes_clean = 0;
+  size_t bytes_lossy = 0;
+  uint32_t ts = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) {
+      encoder->OnReceivedUplinkPacketLossFraction(0.10f);
+    }
+    for (int block = 0; block < 12; ++block) {
+      const std::vector<int16_t> audio(480, 0);
+      encoded.Clear();
+      const AudioEncoder::EncodedInfo info =
+          encoder->Encode(ts, std::span<const int16_t>(audio), &encoded);
+      ts += audio.size();
+      if (info.encoded_bytes > 0) {
+        (pass == 0 ? bytes_clean : bytes_lossy) = info.encoded_bytes;
+      }
+    }
+  }
+  EXPECT_EQ(bytes_clean, 32000u / 8 * 60 / 1000);
+  EXPECT_EQ(bytes_lossy, 32000u / 8 * 60 / 1000);
+}

@@ -60,6 +60,13 @@ third_party P4a-opus-dnn-osce-build.patch
 . P17-presealed-audio-relay.patch
 . P18-strict-frame-protection.patch
 #
+# P19: Opus loss-protection policy "sw3" (loss hint 0 on a clean call, 3 from 4 %
+# reported loss, back to 0 below 2 %), switchable at runtime
+# (qaudion::SetOpusLossPolicySw3, default on; off = P5's floor as before).
+# Edits the encoder and qaudion_tuning.{h,cc} and the factory glue that P5, P8,
+# P13, P15 and P18 touched; applied after all of them.
+. P19-opus-loss-policy-sw3.patch
+#
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
 # header of each file gives the upstream commit, its subject and any adaptation.

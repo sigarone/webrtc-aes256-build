@@ -20,7 +20,7 @@ remain the rollback path.
 
 ```
 m150/series                 <- SOURCE-PATCH author's apply order (does not exist yet)
-m150/patches/P1..P18-*.patch <- SOURCE-PATCH author's patches (P12 = frame anti-replay window, P13 = Opus band ceiling, P14 = privacy-sensitive call capture, P15 = clearable DTLS PQC requirement, P16 = no key length log, P17 = pre-sealed encoded audio relay and receive tap, P18 = strict frame protection flag, default off)
+m150/patches/P1..P19-*.patch <- SOURCE-PATCH author's patches (P12 = frame anti-replay window, P13 = Opus band ceiling, P14 = privacy-sensitive call capture, P15 = clearable DTLS PQC requirement, P16 = no key length log, P17 = pre-sealed encoded audio relay and receive tap, P18 = strict frame protection flag, default off, P19 = Opus loss-protection policy sw3, runtime switch, default on)
 m150/apply-series.sh        <- reads series and applies it
 m150/fetch-opus-dnn-weights.sh
 m150/gates.sh                <- G1-G9, see webrtc-plan.md §2.5
@@ -163,11 +163,11 @@ need a second build with symbols and is not produced (not cheap, not required
 for S0).
 
 `test-webrtc-m150-patches` (ubuntu, free) should be green first - it applies
-the same series against a host x64 build in both GN configs and runs T1-T12
+the same series against a host x64 build in both GN configs and runs T1-T12 and T22
 (T6: tuning API and marker; T7-T9: P12 - shared KAT through the real
 FrameCryptorTransformer, replay window, upstream FrameCryptor gtests; T10: P9
 certificate stats cache; T11: strict-transport negative tests, strict config
-only; T12: P13 Opus band ceiling through the real encoder).
+only; T12: P13 Opus band ceiling through the real encoder; T22: P19 loss policy sw3 through the real encoder).
 
 ## Open items (for the orchestrator / source-patch author, not done here)
 

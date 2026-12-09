@@ -160,10 +160,12 @@ gate_ok G2
 # replay window is compiled into every shipped binary. 'Q-AUDION presealed-relay'
 # (P17, api/crypto/presealed_audio_relay.cc) and 'Q-AUDION strict-frames' (P18,
 # frame cryptor and audio channels) prove the relay/tap and the strict frame
-# protection drop paths are compiled in.
+# protection drop paths are compiled in. 'Q-AUDION opus-plp' (P19, the one line
+# per call with the loss-protection policy and the hint changes) proves the
+# sw3 policy is in the encoder.
 # ---------------------------------------------------------------------------
 echo "::group::G3: Q-AUDION self-check lines"
-for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames'; do
+for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames' 'Q-AUDION opus-plp'; do
   any_hit "$lit" || gate_fail "G3 (missing self-check line: $lit)"
 done
 echo "::endgroup::"
@@ -415,6 +417,13 @@ elif [ "$PLATFORM" = android ]; then
     grep -a -q -i -F 'QaudionRequireDtlsPqcValue' "$f" 2>/dev/null && found=1
   done
   [ "$found" -eq 1 ] || gate_fail "G8 (no QaudionRequireDtlsPqcValue JNI export in any .so, P15 missing)"
+  # P19: the loss-protection policy switch, in classes.jar and as a JNI export.
+  unzip -p "$CJ" "$PCF_CLASS" | grep -a -q -F 'nativeSetQaudionOpusLossPolicySw3' || gate_fail "G8 (PeerConnectionFactory.class lacks nativeSetQaudionOpusLossPolicySw3, P19 missing)"
+  found=0
+  for f in $BINARIES; do
+    grep -a -q -i -F 'QaudionOpusLossPolicySw3' "$f" 2>/dev/null && found=1
+  done
+  [ "$found" -eq 1 ] || gate_fail "G8 (no QaudionOpusLossPolicySw3 JNI export in any .so, P19 missing)"
 else
   # Several headers match *PeerConnectionFactory* (e.g. ...FactoryOptions.h),
   # so look for the declaration itself in the framework's public headers.
@@ -434,6 +443,13 @@ else
     grep -a -q -F 'setQaudionRequireDtlsPqc:' "$f" 2>/dev/null && found=1
   done
   [ "$found" -eq 1 ] || gate_fail "G8 (selector setQaudionRequireDtlsPqc: not found in any Mach-O slice, P15 missing)"
+  # P19: the loss-protection policy switch.
+  grep -q -F 'setQaudionOpusLossPolicySw3:(BOOL)' "$HDR" || gate_fail "G8 (RTCPeerConnectionFactory.h does not declare setQaudionOpusLossPolicySw3:(BOOL), P19 missing)"
+  found=0
+  for f in $BINARIES; do
+    grep -a -q -F 'setQaudionOpusLossPolicySw3:' "$f" 2>/dev/null && found=1
+  done
+  [ "$found" -eq 1 ] || gate_fail "G8 (selector setQaudionOpusLossPolicySw3: not found in any Mach-O slice, P19 missing)"
 fi
 echo "::endgroup::"
 gate_ok G8
