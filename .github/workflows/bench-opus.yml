@@ -61,10 +61,14 @@ jobs:
           JOBS=4 python3 m150/bench/build-variant.py "$RUNNER_TEMP/trees/new" arm64 "$RUNNER_TEMP/bld-new-neon" --no-dotprod
           grep -m1 -o 'FEAT_DotProd\|asimddp' /proc/cpuinfo | head -1 || echo "runner CPU reports no asimddp"
           python3 m150/bench/dotprod-check.py "$RUNNER_TEMP/bld-new-neon/opusbench" "$RUNNER_TEMP/bld-new/opusbench" "$RUNNER_TEMP/work-dot" "$RUNNER_TEMP/result-dotprod.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      # P19: which coded modes get in-band FEC at which loss hint (the number sw3 chooses: 0 clean, 3 lossy).
+      - name: LBRR per coded mode and loss hint
+        run: python3 m150/bench/lbrr-matrix.py "$RUNNER_TEMP/bld-new/opusbench" "$RUNNER_TEMP/work-lbrr" "$RUNNER_TEMP/result-lbrr.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/result.json
             ${{ runner.temp }}/result-dotprod.json
+            ${{ runner.temp }}/result-lbrr.json
           if-no-files-found: warn
