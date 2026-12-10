@@ -1,5 +1,5 @@
 #!/bin/sh
-# gates.sh - binary gates G1-G11 for the M150 builds (Android, iOS, Windows; plan
+# gates.sh - binary gates G1-G12 for the M150 builds (Android, iOS, Windows; plan
 # webrtc-plan.md v2 §2.5). Stops at the FIRST failing gate (fail closed,
 # same convention as ci/assert-no-key-strings.sh: an inconclusive check is a
 # failure, never a pass-by-default).
@@ -246,6 +246,42 @@ any_hit "$NOLACE_NAME" || gate_fail "G11 (NoLACE weight name '$NOLACE_NAME' not 
 if any_hit 'bbwenet_'; then gate_fail "G11 (OSCE-BWE weights 'bbwenet_' present - P4a does not compile OSCE-BWE in)"; fi
 echo "::endgroup::"
 gate_ok G11
+
+# ---------------------------------------------------------------------------
+# G12 - the ARMv8.2 dot-product kernels of the deep-PLC/OSCE nets (P4a,
+# dnn/arm/nnet_dotprod.c, chosen at run time) are in every arm64 binary. A
+# release binary is stripped, so there is no symbol to look for: the signal is
+# the instruction itself. SDOT/UDOT (vector form) have a fixed encoding
+# (word & 0xBFE0FC00 == 0x0E809400: Q and U are the two masked-out bits), and
+# only that one source file is compiled with +dotprod, so a handful of such
+# words proves the file is in the binary; none means the build fell back to
+# NEON only (or the RTCD table is missing and the linker dropped the file).
+# Both iOS slices (device, simulator) and the Android arm64-v8a .so must carry
+# it. Windows (x64) has no such kernels: skipped.
+# ---------------------------------------------------------------------------
+if [ "$PLATFORM" = windows ]; then
+  echo "G12: skipped on windows (x64)"
+else
+  echo "::group::G12: dot-product kernels present (arm64)"
+  PYG12=""
+  for cand in python3 python py; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'pass' >/dev/null 2>&1; then PYG12=$cand; break; fi
+  done
+  [ -n "$PYG12" ] || gate_fail "G12 (no working python to scan for SDOT/UDOT)"
+  for f in $BINARIES; do
+    "$PYG12" - "$f" <<'PYEOF' || gate_fail "G12 (no SDOT/UDOT instructions in $f: the dot-product kernels of P4a are not in the binary)"
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+n = len(data) // 4 * 4
+words = struct.unpack('<%dI' % (n // 4), data[:n])
+dot = sum(1 for w in words if (w & 0xBFE0FC00) == 0x0E809400)
+print("%s: %d SDOT/UDOT words" % (sys.argv[1], dot))
+sys.exit(0 if dot >= 8 else 1)
+PYEOF
+  done
+  echo "::endgroup::"
+  gate_ok G12
+fi
 
 # ---------------------------------------------------------------------------
 # G5 - no codec internals exported. Android: llvm-nm -D --defined-only must

@@ -67,6 +67,10 @@ third_party P4a-opus-dnn-osce-build.patch
 # P13, P15 and P18 touched; applied after all of them.
 . P19-opus-loss-policy-sw3.patch
 #
+# P20: the call audio targets (APM incl. AEC3/NS/AGC2, common_audio, NetEq, the
+# Opus glue, the frame cryptor) built for speed (-O3) in release builds.
+. P20-call-audio-optimize-speed.patch
+#
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
 # header of each file gives the upstream commit, its subject and any adaptation.

@@ -70,7 +70,13 @@ static double pct(double *v, int n, double p) { qsort(v, n, sizeof(double), cmpd
 int main(int argc, char **argv) {
   if (argc < 2) return 1;
   if (!strcmp(argv[1], "info")) {
+#ifdef BENCH_ARM_RTCD
+    /* the arch libopus picked on this CPU: 3 = NEON kernels, 4 = NEON + dot product */
+    extern int opus_select_arch(void);
+    printf("{\"version\":\"%s\",\"arm_arch\":%d}\n", opus_get_version_string(), opus_select_arch());
+#else
     printf("{\"version\":\"%s\"}\n", opus_get_version_string());
+#endif
     return 0;
   }
   if (!strcmp(argv[1], "enc") && argc >= 4) {

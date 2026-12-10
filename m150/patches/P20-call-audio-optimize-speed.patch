@@ -1,0 +1,679 @@
+Call-audio targets built for speed (-O3, "optimize_speed") in release builds.
+
+Chromium's default optimization is chosen per platform (build/config/compiler,
+optimize_for_size in compiler.gni): -Os on Android (optimize_for_size is true
+unless is_high_end_android), -O2 on iOS. That is right for a browser and wrong
+for the call audio path, where CPU per 60 ms frame is what matters on weak
+phones. Chromium itself lifts third_party/opus to -O3 (optimize_speed) and
+BoringSSL and libvpx to -O2 (optimize_max) for the same reason; the WebRTC audio
+code had no such override. The Android build also sets optimize_for_size=false
+(build-m150-android.yml), which makes -O2 the default of every other target
+there, so the platform default is -O2 on both platforms and these targets are
+-O3. iOS keeps -O2 for everything else.
+
+Targets (rtc_library/rtc_source_set/rtc_static_library with compiled sources; the
+test, mock, tool and utility targets of those files are left alone):
+- modules/audio_processing: audio_buffer, high_pass_filter, post_filter,
+  gain_controller2, audio_processing, residual_echo_detector, rms_level
+- modules/audio_processing/aec3: aec3 (echo canceller, incl. its NEON paths)
+- modules/audio_processing/ns: ns (noise suppressor)
+- modules/audio_processing/agc2 and agc2/rnn_vad: the adaptive digital gain, the
+  input volume controller, the RNN voice activity detector and its layers
+- modules/audio_processing/agc (legacy AGC, level estimation), utility (biquad,
+  pffft wrapper)
+- common_audio: common_audio, common_audio_c (signal processing, resampler,
+  NEON paths), common_audio_cc, fir_filter_factory
+- modules/audio_coding: neteq (jitter buffer, time stretch, PLC glue),
+  webrtc_opus, webrtc_opus_wrapper, audio_coding_opus_common
+- modules/audio_mixer: audio_mixer_impl
+- api/crypto: frame_crypto_transformer (the AES-256 frame cryptor)
+Not changed on purpose: BoringSSL (already -O2 by Chromium; its AES-GCM and
+GHASH are the ARMv8 crypto-extension assembly, run-time selected), libsrtp (only
+glue around BoringSSL), libvpx (-O2 by Chromium), opus (-O3 by Chromium).
+
+Mechanism, the same as Chromium's opus target: `suppressed_configs` drops
+//build/config/compiler:default_optimization (rtc_* templates forward it, see
+set_defaults in webrtc.gni and the thin_archive use in BUILD.gn) and
+`configs` adds //build/config/compiler:optimize_speed; both only when
+!is_debug. -O3 and -O2 do not change semantics: no -ffast-math, no change of
+-ffp-contract, so float results are those of the existing build up to what a
+different inlining/vectorization order does to LSBs of float sums, which the
+KATs and unit tests of the series already accept.
+
+Order: after P19 (it adds lines inside blocks that other patches touch only at
+other places: api/crypto/BUILD.gn (P1, P6, P12, P17, P18) and
+modules/audio_coding/BUILD.gn (P4b, P8) were checked to take this patch on top).
+Touches (dir "."): the BUILD.gn files listed above.
+
+diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
+index bbf4b57..cd31612 100644
+--- a/api/crypto/BUILD.gn
++++ b/api/crypto/BUILD.gn
+@@ -17,6 +17,13 @@ group("crypto") {
+ }
+ 
+ rtc_library("frame_crypto_transformer") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+   sources = [
+     "frame_crypto_transformer.cc",
+diff --git a/common_audio/BUILD.gn b/common_audio/BUILD.gn
+index e7de9bd..c769d4d 100644
+--- a/common_audio/BUILD.gn
++++ b/common_audio/BUILD.gn
+@@ -11,6 +11,13 @@ import("../webrtc.gni")
+ visibility = [ ":*" ]
+ 
+ rtc_library("common_audio") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility += [ "*" ]
+   sources = [
+     "audio_converter.cc",
+@@ -102,6 +109,13 @@ rtc_source_set("common_audio_c_arm_asm") {
+ }
+ 
+ rtc_library("common_audio_c") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility += webrtc_default_visibility
+   sources = [
+     "ring_buffer.c",
+@@ -189,6 +203,13 @@ rtc_library("common_audio_c") {
+ }
+ 
+ rtc_library("common_audio_cc") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility += webrtc_default_visibility
+   sources = [
+     "signal_processing/dot_product_with_scale.cc",
+@@ -214,6 +235,13 @@ rtc_source_set("fir_filter") {
+ }
+ 
+ rtc_library("fir_filter_factory") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility += webrtc_default_visibility
+   sources = [
+     "fir_filter_c.cc",
+diff --git a/modules/audio_coding/BUILD.gn b/modules/audio_coding/BUILD.gn
+index afe7378..85293c1 100644
+--- a/modules/audio_coding/BUILD.gn
++++ b/modules/audio_coding/BUILD.gn
+@@ -236,6 +236,13 @@ rtc_library("pcm16b_c") {
+ }
+ 
+ rtc_library("audio_coding_opus_common") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "codecs/opus/audio_coder_opus_common.cc",
+     "codecs/opus/audio_coder_opus_common.h",
+@@ -250,6 +257,13 @@ rtc_library("audio_coding_opus_common") {
+ }
+ 
+ rtc_library("webrtc_opus") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility += webrtc_default_visibility
+   poisonous = [ "audio_codecs" ]
+   sources = [
+@@ -320,6 +334,13 @@ rtc_library("webrtc_multiopus") {
+ }
+ 
+ rtc_library("webrtc_opus_wrapper") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   poisonous = [ "audio_codecs" ]
+   sources = [
+     "codecs/opus/opus_inst.h",
+@@ -421,6 +442,13 @@ rtc_library("audio_network_adaptor") {
+ }
+ 
+ rtc_library("neteq") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility += webrtc_default_visibility
+   sources = [
+     "neteq/accelerate.cc",
+diff --git a/modules/audio_mixer/BUILD.gn b/modules/audio_mixer/BUILD.gn
+index 49daca4..e9fa966 100644
+--- a/modules/audio_mixer/BUILD.gn
++++ b/modules/audio_mixer/BUILD.gn
+@@ -16,6 +16,13 @@ group("audio_mixer") {
+ }
+ 
+ rtc_library("audio_mixer_impl") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+   sources = [
+     "audio_mixer_impl.cc",
+diff --git a/modules/audio_processing/BUILD.gn b/modules/audio_processing/BUILD.gn
+index de69153..7864667 100644
+--- a/modules/audio_processing/BUILD.gn
++++ b/modules/audio_processing/BUILD.gn
+@@ -40,6 +40,13 @@ rtc_library("audio_frame_proxies") {
+ }
+ 
+ rtc_library("audio_buffer") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+ 
+   configs += [ ":apm_debug_dump" ]
+@@ -67,6 +74,13 @@ rtc_library("audio_buffer") {
+ }
+ 
+ rtc_library("high_pass_filter") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+ 
+   sources = [
+@@ -84,6 +98,13 @@ rtc_library("high_pass_filter") {
+ }
+ 
+ rtc_library("post_filter") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+ 
+   sources = [
+@@ -116,6 +137,13 @@ rtc_library("aec_dump_interface") {
+ }
+ 
+ rtc_library("gain_controller2") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   configs += [ ":apm_debug_dump" ]
+   sources = [
+     "gain_controller2.cc",
+@@ -148,6 +176,13 @@ rtc_library("gain_controller2") {
+ }
+ 
+ rtc_library("audio_processing") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+   configs += [ ":apm_debug_dump" ]
+   sources = [
+@@ -211,6 +246,13 @@ rtc_library("audio_processing") {
+ }
+ 
+ rtc_library("residual_echo_detector") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   poisonous = [ "default_echo_detector" ]
+   configs += [ ":apm_debug_dump" ]
+   sources = [
+@@ -235,6 +277,13 @@ rtc_library("residual_echo_detector") {
+ }
+ 
+ rtc_library("rms_level") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+   sources = [
+     "rms_level.cc",
+diff --git a/modules/audio_processing/aec3/BUILD.gn b/modules/audio_processing/aec3/BUILD.gn
+index 22b5419..5d2c441 100644
+--- a/modules/audio_processing/aec3/BUILD.gn
++++ b/modules/audio_processing/aec3/BUILD.gn
+@@ -12,6 +12,13 @@ if (rtc_enable_protobuf) {
+ }
+ 
+ rtc_library("aec3") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+   configs += [ "..:apm_debug_dump" ]
+   sources = [
+diff --git a/modules/audio_processing/agc/BUILD.gn b/modules/audio_processing/agc/BUILD.gn
+index d84073a..474acca 100644
+--- a/modules/audio_processing/agc/BUILD.gn
++++ b/modules/audio_processing/agc/BUILD.gn
+@@ -13,6 +13,13 @@ rtc_source_set("gain_control_interface") {
+ }
+ 
+ rtc_library("agc") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "agc_manager_direct.cc",
+     "agc_manager_direct.h",
+@@ -40,6 +47,13 @@ rtc_library("agc") {
+ }
+ 
+ rtc_library("level_estimation") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "agc.cc",
+     "agc.h",
+@@ -55,6 +69,13 @@ rtc_library("level_estimation") {
+ }
+ 
+ rtc_library("legacy_agc") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [
+     ":*",
+     "..:*",
+diff --git a/modules/audio_processing/agc2/BUILD.gn b/modules/audio_processing/agc2/BUILD.gn
+index ae07f7f..9a5832a 100644
+--- a/modules/audio_processing/agc2/BUILD.gn
++++ b/modules/audio_processing/agc2/BUILD.gn
+@@ -9,6 +9,13 @@
+ import("../../../webrtc.gni")
+ 
+ rtc_library("speech_level_estimator") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "speech_level_estimator.cc",
+     "speech_level_estimator.h",
+@@ -37,6 +44,13 @@ rtc_library("speech_level_estimator") {
+ }
+ 
+ rtc_library("adaptive_digital_gain_controller") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "adaptive_digital_gain_controller.cc",
+     "adaptive_digital_gain_controller.h",
+@@ -64,6 +78,13 @@ rtc_library("adaptive_digital_gain_controller") {
+ }
+ 
+ rtc_library("saturation_protector") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "saturation_protector.cc",
+     "saturation_protector.h",
+@@ -88,6 +109,13 @@ rtc_library("saturation_protector") {
+ }
+ 
+ rtc_library("biquad_filter") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "./*" ]
+   sources = [
+     "biquad_filter.cc",
+@@ -97,6 +125,13 @@ rtc_library("biquad_filter") {
+ }
+ 
+ rtc_library("clipping_predictor") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [
+     "../agc",
+     "./*",
+@@ -125,6 +160,13 @@ rtc_source_set("common") {
+ }
+ 
+ rtc_library("fixed_digital") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "fixed_digital_level_estimator.cc",
+     "fixed_digital_level_estimator.h",
+@@ -157,6 +199,13 @@ rtc_library("fixed_digital") {
+ }
+ 
+ rtc_library("gain_applier") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "gain_applier.cc",
+     "gain_applier.h",
+@@ -187,6 +236,13 @@ rtc_source_set("gain_map") {
+ }
+ 
+ rtc_library("input_volume_controller") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "input_volume_controller.cc",
+     "input_volume_controller.h",
+@@ -220,6 +276,13 @@ rtc_library("input_volume_controller") {
+ }
+ 
+ rtc_library("noise_level_estimator") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "noise_level_estimator.cc",
+     "noise_level_estimator.h",
+@@ -239,6 +302,13 @@ rtc_library("noise_level_estimator") {
+ }
+ 
+ rtc_library("vad_wrapper") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "vad_wrapper.cc",
+     "vad_wrapper.h",
+@@ -268,6 +338,13 @@ rtc_library("vad_wrapper") {
+ }
+ 
+ rtc_library("cpu_features") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "cpu_features.cc",
+     "cpu_features.h",
+@@ -464,6 +541,13 @@ rtc_library("test_utils") {
+ }
+ 
+ rtc_library("input_volume_stats_reporter") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "input_volume_stats_reporter.cc",
+     "input_volume_stats_reporter.h",
+diff --git a/modules/audio_processing/agc2/rnn_vad/BUILD.gn b/modules/audio_processing/agc2/rnn_vad/BUILD.gn
+index 0f581c6..9edfabe 100644
+--- a/modules/audio_processing/agc2/rnn_vad/BUILD.gn
++++ b/modules/audio_processing/agc2/rnn_vad/BUILD.gn
+@@ -9,6 +9,13 @@
+ import("../../../../webrtc.gni")
+ 
+ rtc_library("rnn_vad") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "../*" ]
+   sources = [
+     "features_extraction.cc",
+@@ -38,6 +45,13 @@ rtc_library("rnn_vad") {
+ }
+ 
+ rtc_library("rnn_vad_auto_correlation") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "auto_correlation.cc",
+     "auto_correlation.h",
+@@ -62,6 +76,13 @@ rtc_source_set("rnn_vad_common") {
+ }
+ 
+ rtc_library("rnn_vad_lp_residual") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "lp_residual.cc",
+     "lp_residual.h",
+@@ -73,6 +94,13 @@ rtc_library("rnn_vad_lp_residual") {
+ }
+ 
+ rtc_library("rnn_vad_layers") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "rnn_fc.cc",
+     "rnn_fc.h",
+@@ -131,6 +159,13 @@ if (current_cpu == "x86" || current_cpu == "x64") {
+ }
+ 
+ rtc_library("rnn_vad_pitch") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "pitch_search.cc",
+     "pitch_search.h",
+@@ -171,6 +206,13 @@ rtc_source_set("rnn_vad_sequence_buffer") {
+ }
+ 
+ rtc_library("rnn_vad_spectral_features") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "spectral_features.cc",
+     "spectral_features.h",
+diff --git a/modules/audio_processing/ns/BUILD.gn b/modules/audio_processing/ns/BUILD.gn
+index 6324ed2..c516594 100644
+--- a/modules/audio_processing/ns/BUILD.gn
++++ b/modules/audio_processing/ns/BUILD.gn
+@@ -9,6 +9,13 @@
+ import("../../../webrtc.gni")
+ 
+ rtc_static_library("ns") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "*" ]
+   configs += [ "..:apm_debug_dump" ]
+   sources = [
+diff --git a/modules/audio_processing/utility/BUILD.gn b/modules/audio_processing/utility/BUILD.gn
+index 180bdbe..a330250 100644
+--- a/modules/audio_processing/utility/BUILD.gn
++++ b/modules/audio_processing/utility/BUILD.gn
+@@ -9,6 +9,13 @@
+ import("../../../webrtc.gni")
+ 
+ rtc_library("cascaded_biquad_filter") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   sources = [
+     "cascaded_biquad_filter.cc",
+     "cascaded_biquad_filter.h",
+@@ -17,6 +24,13 @@ rtc_library("cascaded_biquad_filter") {
+ }
+ 
+ rtc_library("pffft_wrapper") {
++  # Q-Audion (P20): this target is on the call audio path, so it is built for
++  # speed (-O3, "optimize_speed") instead of the platform default (-Os on
++  # Android, -O2 on iOS). Same mechanism Chromium uses for opus. Release only.
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
+   visibility = [ "../*" ]
+   sources = [
+     "pffft_wrapper.cc",
