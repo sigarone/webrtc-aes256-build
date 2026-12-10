@@ -163,9 +163,11 @@ gate_ok G2
 # protection drop paths are compiled in. 'Q-AUDION opus-plp' (P19, the one line
 # per call with the loss-protection policy and the hint changes) proves the
 # sw3 policy is in the encoder.
+# 'Q-AUDION opus-enc lib=' (P4d, the line per encoder with the libopus version and
+# the CPU kernel family libopus selected) proves the run-time report is in the binary.
 # ---------------------------------------------------------------------------
 echo "::group::G3: Q-AUDION self-check lines"
-for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames' 'Q-AUDION opus-plp'; do
+for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames' 'Q-AUDION opus-plp' 'Q-AUDION opus-enc lib='; do
   any_hit "$lit" || gate_fail "G3 (missing self-check line: $lit)"
 done
 echo "::endgroup::"

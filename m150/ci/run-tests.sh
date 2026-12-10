@@ -98,6 +98,12 @@ T12_FILTER="QaudionOpusBandLimit.*"
 # call, the hint-change counter, packet size untouched. Same file and splice as
 # T12. The rule itself (QaudionTuning.LossPolicySw3*) is in T6. Both configs.
 T22_FILTER="QaudionOpusLossPolicy.*"
+# T23 (P4d, modules_unittests): the "Q-AUDION opus-enc lib=.. arch=.. kernel=.." line of
+# a real encoder and the once-per-process "Q-AUDION opus-dec" line of the first decoder,
+# read through a log sink at WARNING (exact shape, libopus 1.6.1, the kernel family of
+# the host CPU, one line per created encoder); the sample lines are printed. Same file
+# and splice as T12. Both configs.
+T23_FILTER="QaudionOpusRuntimeInfo.*"
 
 # T13-T17 (U-* upstream fixes): the unit tests of the code those patches touch.
 # T13 (modules_unittests): RTP packetizers, forward error correction, the video packet
@@ -143,7 +149,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
             "T13:modules_unittests:$T13_FILTER" "T14:rtc_unittests:$T14_FILTER" \
             "T15:peerconnection_unittests:$T15_FILTER" "T16:dcsctp_unittests:$T16_FILTER" \
             "T17:common_video_unittests:$T17_FILTER" "T18:modules_tests:$T18_FILTER"             "T19:video_tests:$T19_FILTER" \
-            "T20:rtc_unittests:$T20_FILTER" "T21:audio_engine_tests:$T21_FILTER"             "T22:modules_unittests:$T22_FILTER"; do
+            "T20:rtc_unittests:$T20_FILTER" "T21:audio_engine_tests:$T21_FILTER"             "T22:modules_unittests:$T22_FILTER" "T23:modules_unittests:$T23_FILTER"; do
   name=${spec%%:*}
   rest=${spec#*:}
   bin=${rest%%:*}
@@ -168,7 +174,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
   # Minimum number of tests a filter must select. T6/T11 are ours: if a guard
   # (#if) ever drops most of them the remaining few must not keep the job green.
   min=1
-  case "$name" in T6) min=13 ;; T11) min=14 ;; T12) min=4 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
+  case "$name" in T6) min=13 ;; T11) min=14 ;; T12) min=4 ;; T23) min=4 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
   if [ "${n:-0}" -lt "$min" ]; then
     echo "::error::$name: filter '$filt' selects ${n:-0} test(s) in $bin, expected at least $min - the check would silently pass"
     exit 1

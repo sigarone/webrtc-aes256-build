@@ -182,7 +182,16 @@ def patch_opus_encoder_test(src):
     b = '#include "rtc_base/checks.h"\n'
     if b not in text:
         die("anchor '#include \"rtc_base/checks.h\"' not found in audio_encoder_opus_unittest.cc")
-    text = text.replace(b, b + '#include "rtc_base/qaudion_tuning.h"\n', 1)
+    text = text.replace(b, b + '#include "rtc_base/logging.h"\n#include "rtc_base/qaudion_tuning.h"\n', 1)
+    # T23 (P4d): the opus-dec/opus-enc line tests need printf, std::regex, the log
+    # sink and the decoder class.
+    for anchor, extra, before in (("#include <cstdint>\n", "#include <cstdio>\n", False),
+                                  ("#include <optional>\n", "#include <regex>\n", False),
+                                  ('#include "modules/audio_coding/codecs/opus/audio_encoder_opus.h"\n',
+                                   '#include "modules/audio_coding/codecs/opus/audio_decoder_opus.h"\n', True)):
+        if anchor not in text:
+            die("anchor '%s' not found in audio_encoder_opus_unittest.cc" % anchor.strip())
+        text = text.replace(anchor, (extra + anchor) if before else (anchor + extra), 1)
     # the helpers the tests use live in the file's anonymous namespace
     for needed in ("constexpr int kDefaultOpusPayloadType", "constexpr int64_t kInitialTimeUs"):
         if needed not in text:

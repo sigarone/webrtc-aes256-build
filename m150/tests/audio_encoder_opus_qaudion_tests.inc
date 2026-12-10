@@ -381,3 +381,120 @@ TEST_F(QaudionOpusLossPolicy, TheEncoderCountsItsPacketsPerCodedModeAndTheOnesWi
   // CELT-only packets never carry LBRR.
   EXPECT_EQ(encoder->qaudion_tx_lbrr(2), 0);
 }
+
+// T23 (P4d): the libopus version and the run-time CPU kernel family reach the
+// native log. The tests read the real "Q-AUDION opus-enc" line, written by
+// WebRtcOpus_EncoderCreate, through a log sink at WARNING (the severity the
+// apps' release sinks admit), and the once-per-process "Q-AUDION opus-dec"
+// line of the first decoder. The lines are printed, so a CI log shows the
+// exact text a call would put in the apps' logs.
+class QaudionOpusRuntimeInfoSink : public LogSink {
+ public:
+  QaudionOpusRuntimeInfoSink() { LogMessage::AddLogToStream(this, LS_WARNING); }
+  ~QaudionOpusRuntimeInfoSink() override { LogMessage::RemoveLogToStream(this); }
+  void OnLogMessage(const std::string& message) override {
+    OnLogMessage(absl::string_view(message));
+  }
+  void OnLogMessage(absl::string_view message) override {
+    lines_.emplace_back(message);
+  }
+  // The text of the line from the marker to its end (the sink may prefix the
+  // file and line), or "" when there is none.
+  std::vector<std::string> Lines(const std::string& marker) const {
+    std::vector<std::string> out;
+    for (const std::string& line : lines_) {
+      const size_t pos = line.find(marker);
+      if (pos == std::string::npos) {
+        continue;
+      }
+      std::string text = line.substr(pos);
+      while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+      }
+      out.push_back(text);
+    }
+    return out;
+  }
+
+ private:
+  std::vector<std::string> lines_;
+};
+
+TEST(QaudionOpusRuntimeInfo, TheEncoderLogsTheLibraryAndTheKernelFamilyOnCreation) {
+  QaudionOpusRuntimeInfoSink sink;
+  OpusEncInst* encoder = nullptr;
+  ASSERT_EQ(0, WebRtcOpus_EncoderCreate(&encoder, 1, 0, 48000));
+  ASSERT_EQ(0, WebRtcOpus_EncoderFree(encoder));
+
+  const std::vector<std::string> lines = sink.Lines("Q-AUDION opus-enc lib=");
+  ASSERT_EQ(1u, lines.size());
+  printf("T23 sample: %s\n", lines[0].c_str());
+  const std::regex shape(
+      "Q-AUDION opus-enc lib=libopus ([0-9]+\.[0-9]+\.[0-9]+) "
+      "arch=(-?[0-9]) kernel=([a-z0-9.]+)");
+  std::smatch m;
+  ASSERT_TRUE(std::regex_match(lines[0], m, shape)) << lines[0];
+  EXPECT_EQ("1.6.1", m[1].str());
+  const int arch = std::stoi(m[2].str());
+  EXPECT_EQ(WebRtcOpus_CpuArch(), arch);
+  EXPECT_EQ(std::string(WebRtcOpus_CpuArchName(arch)), m[3].str());
+#if defined(__x86_64__) || defined(_M_X64)
+  // Every x86-64 CPU has SSE2: a build with the run-time query reports at
+  // least that, never "c" or -1.
+  EXPECT_GE(arch, 2);
+  EXPECT_NE("unknown", m[3].str());
+#endif
+}
+
+TEST(QaudionOpusRuntimeInfo, EveryCreationWritesItsOwnLine) {
+  QaudionOpusRuntimeInfoSink sink;
+  for (int i = 0; i < 2; ++i) {
+    OpusEncInst* encoder = nullptr;
+    ASSERT_EQ(0, WebRtcOpus_EncoderCreate(&encoder, 1, 0, 48000));
+    ASSERT_EQ(0, WebRtcOpus_EncoderFree(encoder));
+  }
+  const std::vector<std::string> lines = sink.Lines("Q-AUDION opus-enc lib=");
+  ASSERT_EQ(2u, lines.size());
+  EXPECT_EQ(lines[0], lines[1]);
+}
+
+TEST(QaudionOpusRuntimeInfo, TheKernelNamesAreFixedAndOutOfRangeIsUnknown) {
+  EXPECT_STREQ("unknown", WebRtcOpus_CpuArchName(-1));
+  EXPECT_STREQ("unknown", WebRtcOpus_CpuArchName(5));
+  EXPECT_STREQ("unknown", WebRtcOpus_CpuArchName(1000));
+#if defined(__x86_64__) || defined(_M_X64)
+  EXPECT_STREQ("c", WebRtcOpus_CpuArchName(0));
+  EXPECT_STREQ("sse2", WebRtcOpus_CpuArchName(2));
+  EXPECT_STREQ("sse4.1", WebRtcOpus_CpuArchName(3));
+  EXPECT_STREQ("avx2", WebRtcOpus_CpuArchName(4));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  EXPECT_STREQ("c", WebRtcOpus_CpuArchName(0));
+  EXPECT_STREQ("neon", WebRtcOpus_CpuArchName(3));
+  EXPECT_STREQ("dotprod", WebRtcOpus_CpuArchName(4));
+#endif
+  // The cached value does not change.
+  EXPECT_EQ(WebRtcOpus_CpuArch(), WebRtcOpus_CpuArch());
+}
+
+TEST(QaudionOpusRuntimeInfo, TheFirstDecoderOfTheProcessLogsTheLibraryAndTheKernelFamily) {
+  QaudionOpusRuntimeInfoSink sink;
+  FieldTrials field_trials = CreateTestFieldTrials("");
+  AudioDecoderOpusImpl decoder(field_trials, 1, 16000);
+  const std::vector<std::string> lines = sink.Lines("Q-AUDION opus-dec ");
+  if (lines.empty()) {
+    // The line is written once per process, by whichever decoder comes first;
+    // an earlier test of this binary has used it up.
+    GTEST_SKIP() << "the opus-dec line of this process was written earlier";
+  }
+  ASSERT_EQ(1u, lines.size());
+  printf("T23 sample: %s\n", lines[0].c_str());
+  const std::regex shape(
+      "Q-AUDION opus-dec deep_plc_compiled=([01]) osce_compiled=([01]) "
+      "codec_plc=([01]) complexity=([0-9]+) lib=libopus ([0-9]+\.[0-9]+\.[0-9]+) "
+      "arch=(-?[0-9]) kernel=([a-z0-9.]+)");
+  std::smatch m;
+  ASSERT_TRUE(std::regex_match(lines[0], m, shape)) << lines[0];
+  EXPECT_EQ("1.6.1", m[5].str());
+  EXPECT_EQ(WebRtcOpus_CpuArch(), std::stoi(m[6].str()));
+  EXPECT_EQ(std::string(WebRtcOpus_CpuArchName(WebRtcOpus_CpuArch())), m[7].str());
+}

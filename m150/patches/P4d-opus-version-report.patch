@@ -1,37 +1,98 @@
-Opus: the "Q-AUDION opus-dec" log line reports the libopus version string, and
-that keeps the string in the binary (gate G11).
+Opus: the "Q-AUDION opus-dec" and "Q-AUDION opus-enc" log lines report which
+libopus the binary carries and which CPU kernel family it selected at run time,
+and that keeps the version string in the binary (gate G11).
 
-opus_get_version_string() ("libopus " PACKAGE_VERSION; P4c defines
-PACKAGE_VERSION="1.6.1") is not called by WebRTC, so the linker drops it and
-the artifact does not contain the string at all (the first dplc-17 Android
-build stopped at G11 for that reason). WebRtcOpus_LibraryVersion() returns it,
-and the one-per-process decoder log line of P4b prints it as lib=... , so the
-self-check of every call log now also says which libopus the phone runs.
+Library version. opus_get_version_string() ("libopus " PACKAGE_VERSION; P4c
+defines PACKAGE_VERSION="1.6.1") is not called by WebRTC, so the linker drops it
+and the artifact does not contain the string at all (the first dplc-17 Android
+build stopped at G11 for that reason). WebRtcOpus_LibraryVersion() returns it.
+
+CPU kernels. libopus picks the kernels of its neural nets (and, on x64, of
+several CELT/SILK functions) at run time: opus_select_arch() in
+celt/arm/armcpu.c (arm64: 0 C, 1 EDSP, 2 media, 3 NEON, 4 NEON + dot product)
+or celt/x86/x86cpu.c (x64: 0 C, 1 SSE, 2 SSE2, 3 SSE4.1, 4 AVX2); it is the
+value libopus stores in every encoder and decoder it creates. It is not in a
+public header, and nothing reported it. WebRtcOpus_CpuArch() asks it once per
+process (-1 in a build without the query: only arm64 and x64 targets, which
+define QAUDION_OPUS_DEEP_PLC, are built with RTCD and have the symbol) and
+WebRtcOpus_CpuArchName() gives the fixed name.
+
+Log lines (WARNING, so that they pass the release log sinks of the apps; numbers
+and fixed strings only):
+  Q-AUDION opus-dec deep_plc_compiled=1 osce_compiled=1 codec_plc=1 complexity=7
+      lib=libopus 1.6.1 arch=4 kernel=dotprod
+    once per process (P4b), at the first decoder;
+  Q-AUDION opus-enc lib=libopus 1.6.1 arch=4 kernel=dotprod
+    once per encoder instance (WebRtcOpus_EncoderCreate), i.e. once per call
+    unless the codec is renegotiated. The two other opus-enc lines (P5/P13) keep
+    their shape; a reader tells them apart by the field after "opus-enc ".
+Test T23 (m150/tests) reads the real line from a real encoder through a log sink.
 
 Touches (dir "."): modules/audio_coding/codecs/opus/audio_decoder_opus.cc,
 opus_interface.cc, opus_interface.h. Applies on top of P4b (and nothing else of
-the series touches these files); checked with P4b applied to the files of
+the series touches these files before P19, which adds a function in
+opus_interface.cc elsewhere); checked with P4b applied to the files of
 sigarone/webrtc a6e44487fb2a.
 
 diff --git a/modules/audio_coding/codecs/opus/audio_decoder_opus.cc b/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
-index d671a3e..8e74720 100644
+index d671a3e..434177f 100644
 --- a/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
 +++ b/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
-@@ -67,7 +67,8 @@ AudioDecoderOpusImpl::AudioDecoderOpusImpl(const FieldTrialsView& field_trials,
+@@ -67,7 +67,11 @@ AudioDecoderOpusImpl::AudioDecoderOpusImpl(const FieldTrialsView& field_trials,
                          << " osce_compiled=" << kOsceCompiledIn
                          << " codec_plc=" << (generate_plc_ ? 1 : 0)
                          << " complexity="
 -                        << WebRtcOpus_DecoderComplexity(dec_state_);
 +                        << WebRtcOpus_DecoderComplexity(dec_state_)
-+                        << " lib=" << WebRtcOpus_LibraryVersion();
++                        << " lib=" << WebRtcOpus_LibraryVersion()
++                        << " arch=" << WebRtcOpus_CpuArch()
++                        << " kernel="
++                        << WebRtcOpus_CpuArchName(WebRtcOpus_CpuArch());
    }
  }
  
 diff --git a/modules/audio_coding/codecs/opus/opus_interface.cc b/modules/audio_coding/codecs/opus/opus_interface.cc
-index 72b73f0..e891d31 100644
+index 72b73f0..6cd8f85 100644
 --- a/modules/audio_coding/codecs/opus/opus_interface.cc
 +++ b/modules/audio_coding/codecs/opus/opus_interface.cc
-@@ -515,6 +515,11 @@ int WebRtcOpus_DecoderComplexity(OpusDecInst* inst) {
+@@ -14,8 +14,20 @@
+ #include <cstdlib>
+ 
+ #include "rtc_base/checks.h"
++#include "rtc_base/logging.h"
+ #include "rtc_base/qaudion_tuning.h"
+ 
++// Q-Audion (P4d): libopus' run-time CPU selection (celt/arm/armcpu.c on arm64,
++// celt/x86/x86cpu.c on x64; both are in the same opus target, built with
++// OPUS_HAVE_RTCD). It is not in a public libopus header. Only the targets that
++// carry the deep-PLC/OSCE self-report define (arm64 and x64, see P4a) have it.
++#if defined(QAUDION_OPUS_DEEP_PLC) && \
++    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
++     defined(_M_X64))
++#define QAUDION_OPUS_HAS_ARCH_QUERY 1
++extern "C" int opus_select_arch(void);
++#endif
++
+ namespace {
+ // Q-Audion (M150 hardening, P4b / finding #15): applies the current runtime
+ // decoder-complexity override - or kQaudionDefaultDecoderComplexity when the
+@@ -110,6 +122,15 @@ int16_t WebRtcOpus_EncoderCreate(OpusEncInst** inst,
+   state->channels = channels;
+   state->sample_rate_hz = sample_rate_hz;
+ 
++  // Q-Audion (P4d): one line per encoder (a call has one unless the codec is
++  // renegotiated): which libopus this is and which CPU kernels it selected.
++  // Same fields as the "Q-AUDION opus-dec" line. Numbers and fixed strings
++  // only; WARNING so that it reaches the apps' native log sinks in release.
++  RTC_LOG(LS_WARNING) << "Q-AUDION opus-enc lib=" << WebRtcOpus_LibraryVersion()
++                      << " arch=" << WebRtcOpus_CpuArch()
++                      << " kernel="
++                      << WebRtcOpus_CpuArchName(WebRtcOpus_CpuArch());
++
+   *inst = state;
+   return 0;
+ }
+@@ -515,6 +536,36 @@ int WebRtcOpus_DecoderComplexity(OpusDecInst* inst) {
    return complexity;
  }
  
@@ -40,14 +101,39 @@ index 72b73f0..e891d31 100644
 +  return opus_get_version_string();
 +}
 +
++int WebRtcOpus_CpuArch(void) {
++#if defined(QAUDION_OPUS_HAS_ARCH_QUERY)
++  // The CPU does not change while the process runs; libopus' own query reads
++  // /proc/cpuinfo on Linux and Android, so ask it once.
++  static const int arch = opus_select_arch();
++  return arch;
++#else
++  return -1;
++#endif
++}
++
++const char* WebRtcOpus_CpuArchName(int arch) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  static const char* const kNames[] = {"c", "edsp", "media", "neon", "dotprod"};
++#elif defined(__x86_64__) || defined(_M_X64)
++  static const char* const kNames[] = {"c", "sse", "sse2", "sse4.1", "avx2"};
++#else
++  static const char* const kNames[] = {"unknown"};
++#endif
++  if (arch < 0 || arch >= static_cast<int>(sizeof(kNames) / sizeof(kNames[0]))) {
++    return "unknown";
++  }
++  return kNames[arch];
++}
++
  /* For decoder to determine if it is to output speech or comfort noise. */
  static int16_t DetermineAudioType(OpusDecInst* inst, size_t encoded_bytes) {
    // Audio type becomes comfort noise if `encoded_byte` is 1 and keeps
 diff --git a/modules/audio_coding/codecs/opus/opus_interface.h b/modules/audio_coding/codecs/opus/opus_interface.h
-index ae0f02a..d6f41a4 100644
+index ae0f02a..25be480 100644
 --- a/modules/audio_coding/codecs/opus/opus_interface.h
 +++ b/modules/audio_coding/codecs/opus/opus_interface.h
-@@ -423,6 +423,16 @@ void WebRtcOpus_DecoderInit(OpusDecInst* inst);
+@@ -423,6 +423,33 @@ void WebRtcOpus_DecoderInit(OpusDecInst* inst);
   */
  int WebRtcOpus_DecoderComplexity(OpusDecInst* inst);
  
@@ -60,6 +146,23 @@ index ae0f02a..d6f41a4 100644
 + * keeps the string in the binary, where the m150 gate G11 reads it.
 + */
 +const char* WebRtcOpus_LibraryVersion(void);
++
++/****************************************************************************
++ * WebRtcOpus_CpuArch() / WebRtcOpus_CpuArchName()
++ *
++ * Q-Audion (P4d): the CPU kernel family libopus selected at run time (RTCD),
++ * the same value libopus stores in every encoder and decoder it creates
++ * (opus_select_arch(), computed once per process and cached here).
++ *   arm64: 0 c, 1 edsp, 2 media, 3 neon, 4 dotprod (ARMv8.2 SDOT, used by the
++ *          deep-PLC/OSCE nets on cores that report it)
++ *   x64:   0 c, 1 sse, 2 sse2, 3 sse4.1, 4 avx2
++ * WebRtcOpus_CpuArch() is -1 in a build without the run-time query (the
++ * Q-Audion deep-PLC build defines QAUDION_OPUS_DEEP_PLC on arm64 and x64 only;
++ * RTCD is on there). WebRtcOpus_CpuArchName() never returns null ("unknown"
++ * for -1 or a value outside 0..4); the names are fixed strings.
++ */
++int WebRtcOpus_CpuArch(void);
++const char* WebRtcOpus_CpuArchName(int arch);
 +
  /****************************************************************************
   * WebRtcOpus_Decode(...)

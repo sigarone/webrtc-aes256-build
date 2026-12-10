@@ -163,11 +163,11 @@ need a second build with symbols and is not produced (not cheap, not required
 for S0).
 
 `test-webrtc-m150-patches` (ubuntu, free) should be green first - it applies
-the same series against a host x64 build in both GN configs and runs T1-T12 and T22
+the same series against a host x64 build in both GN configs and runs T1-T12, T22 and T23
 (T6: tuning API and marker; T7-T9: P12 - shared KAT through the real
 FrameCryptorTransformer, replay window, upstream FrameCryptor gtests; T10: P9
 certificate stats cache; T11: strict-transport negative tests, strict config
-only; T12: P13 Opus band ceiling through the real encoder; T22: P19 loss policy sw3 through the real encoder).
+only; T12: P13 Opus band ceiling through the real encoder; T22: P19 loss policy sw3 through the real encoder; T23: P4d, the `Q-AUDION opus-enc lib=.. arch=.. kernel=..` line of a real encoder and the opus-dec line of the first decoder, read through a WARNING log sink).
 
 ## Open items (for the orchestrator / source-patch author, not done here)
 
