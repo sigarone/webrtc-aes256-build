@@ -88,6 +88,12 @@ OLD_LINE='total_bitRate = bits_to_bitrate(bits_target, st->Fs, frame_size);'
 sed -i.bak 's|total_bitRate = bits_to_bitrate(bits_target, st->Fs, frame_size);|total_bitRate = 8*(bits_target/8)*(st->Fs/frame_size);|' "$ENC"
 rm -f "$ENC.bak"
 grep -q -F 'total_bitRate = 8*(bits_target/8)*(st->Fs/frame_size);' "$ENC" || { echo "::error::fetch-opus-source: SILK bit-budget fix not applied" >&2; exit 1; }
+# Q-Audion fix, the same as the NSQ_del_dec_avx2.c part of m150/patches/P4c-opus-161-chromium.patch
+# (Chromium's 0004-avx2-rounding-shift-overflow.patch): the AVX2 SILK noise shaping quantizer rounds
+# with a shift that can overflow near INT32_MAX. This addon builds that file now (binding.gyp: opus_avx2).
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+( cd "$SRC_DIR" && git apply -p2 --whitespace=nowarn "$HERE/avx2-rounding.patch" ) || { echo "::error::fetch-opus-source: avx2-rounding.patch does not apply (wrong commit?)" >&2; exit 1; }
+grep -q -F 'silk_RSHIFT_ROUND(silk_select_winner' "$SRC_DIR/silk/x86/NSQ_del_dec_avx2.c" || { echo "::error::fetch-opus-source: AVX2 rounding fix not applied" >&2; exit 1; }
 mv "$SRC_DIR" "$DEST/opus"
 echo "fetch-opus-source: ok (commit $OPUS_COMMIT -> $DEST/opus)"
 echo "::endgroup::"

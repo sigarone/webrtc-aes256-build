@@ -19,7 +19,10 @@ binaries stay exactly what the apps get.
   T12  m150/tests/audio_encoder_opus_qaudion_tests.inc is spliced into
        modules/audio_coding/codecs/opus/audio_encoder_opus_unittest.cc (P13:
        the app's ceiling on the Opus coded band, driven through the real
-       AudioEncoderOpusImpl with the 60 ms / 32 kbps CBR wire policy).
+       AudioEncoderOpusImpl with the 60 ms / 32 kbps CBR wire policy), and
+       T22 (P19: the loss-protection policy sw3 through the real encoder).
+       The upstream test PacketLossRateUpperBounded describes the floor mode
+       and is run with the policy off (anchor-checked edit).
 
 T6 and T11 are compiled into rtc_base_unittests, i.e. into rtc_unittests; T12
 into modules_unittests. Every anchor is checked: a moved anchor fails the job
@@ -184,6 +187,21 @@ def patch_opus_encoder_test(src):
     for needed in ("constexpr int kDefaultOpusPayloadType", "constexpr int64_t kInitialTimeUs"):
         if needed not in text:
             die("anchor '%s' not found in audio_encoder_opus_unittest.cc" % needed)
+    # T3 (P19): the upstream test of the 20 % ceiling describes the floor mode;
+    # the policy "sw3" (the default since P19) deliberately never goes above 3.
+    # T22 pins sw3's own behaviour, so this test runs with the policy off.
+    t3 = "TEST_P(AudioEncoderOpusTest, PacketLossRateUpperBounded) {\n"
+    if t3 not in text:
+        die("anchor 'PacketLossRateUpperBounded' not found in audio_encoder_opus_unittest.cc")
+    text = text.replace(t3, t3 + (
+        "  // Q-Audion (P19): the 20 % ceiling is a property of the floor mode.\n"
+        "  struct Sw3Off {\n"
+        "    Sw3Off() : saved(qaudion::OpusLossPolicySw3()) {\n"
+        "      qaudion::SetOpusLossPolicySw3(false);\n"
+        "    }\n"
+        "    ~Sw3Off() { qaudion::SetOpusLossPolicySw3(saved); }\n"
+        "    const bool saved;\n"
+        "  } sw3_off;\n"), 1)
     # splice before the closing namespace at the end of the file
     tail = "}  // namespace webrtc\n"
     idx = text.rfind(tail)

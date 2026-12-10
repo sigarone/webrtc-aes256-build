@@ -185,6 +185,31 @@ jobs:
             "$RUNNER_TEMP/webrtc/src/third_party/opus/src/dnn" \
             "$RUNNER_TEMP/webrtc/src/third_party/boringssl/src/include/openssl/ssl.h"
 
+      - name: Report compile flags of the call-audio targets (informational, never fails the build)
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/webrtc/src
+        run: |
+          set +e
+          ARGS=$(find out_ios_libs -name args.gn | head -1)
+          [ -n "$ARGS" ] || { echo "no args.gn found"; exit 0; }
+          OUT=$(dirname "$ARGS")
+          GN=$(ls buildtools/*/gn 2>/dev/null | head -1)
+          {
+            echo "### compile flags (ios arm64) - $OUT"
+            echo '```'
+            cat "$ARGS"
+            for a in optimize_for_size use_thin_lto is_high_end_android; do "$GN" args "$OUT" --list=$a --short 2>/dev/null | head -1; done
+            echo '```'
+            for t in //modules/audio_processing:audio_processing //modules/audio_processing/aec3:aec3 //modules/audio_processing/ns:ns \
+                     //modules/audio_processing/agc2/rnn_vad:rnn_vad //common_audio:common_audio_c //modules/audio_coding:neteq \
+                     //modules/audio_coding:webrtc_opus //third_party/opus:opus //api/crypto:frame_crypto_transformer \
+                     //third_party/boringssl:boringssl //third_party/libsrtp:libsrtp //third_party/libvpx:libvpx //third_party/pffft:pffft; do
+              echo "- $t: $("$GN" desc "$OUT" "$t" cflags 2>/dev/null | grep -E -- '^ *-(O[0-9sz]|march|ffast|fno-fast|flto)' | sort -u | tr -s ' \n' ' ')"
+            done
+            echo "- boringssl_asm aarch64 sources: $("$GN" desc "$OUT" //third_party/boringssl:boringssl_asm sources 2>/dev/null | grep -c -E 'aarch64|armv8')"
+            echo "- ldflags lto: $("$GN" desc "$OUT" //sdk/framework:native_api ldflags 2>/dev/null | grep -c -- '-flto')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Package (ditto, preserve symlinks)
         run: |
           set -euo pipefail

@@ -41,9 +41,25 @@
 
 #define ENABLE_HARDENING 1
 
-/* No runtime CPU dispatch — same reasoning as the private repo: plain-C DNN
- * and codec kernels, one build description across MSVC/clang/gcc. */
-/* #undef OPUS_HAVE_RTCD */
+/* x86-64: SIMD kernels with run-time CPU detection, the way Chromium builds
+ * libopus for the phones' x64 targets (third_party/opus/BUILD.gn, and
+ * m150/patches/P4a-opus-dnn-osce-build.patch for the DNN kernels). SSE and
+ * SSE2 are part of x86-64 and presumed; SSE4.1 and AVX2 are picked at run time
+ * (celt/x86/x86cpu.c, CPU_INFO_BY_C = the compiler's cpuid intrinsic), so a CPU
+ * without AVX2 runs the SSE4.1/SSE2 kernels and one without SSE4.1 the SSE2
+ * ones. Each ISA-specific file is compiled in its own target with its own flags
+ * (binding.gyp: opus_sse41, opus_avx2); nothing else of the library is built
+ * with them. Other architectures keep the plain-C build. */
+#if defined(_M_X64) || defined(__x86_64__)
+#  define OPUS_HAVE_RTCD 1
+#  define CPU_INFO_BY_C 1
+#  define OPUS_X86_MAY_HAVE_SSE 1
+#  define OPUS_X86_MAY_HAVE_SSE2 1
+#  define OPUS_X86_MAY_HAVE_SSE4_1 1
+#  define OPUS_X86_MAY_HAVE_AVX2 1
+#  define OPUS_X86_PRESUME_SSE 1
+#  define OPUS_X86_PRESUME_SSE2 1
+#endif
 
 /* Deep PLC (FARGAN). Identical semantics to the private repo's addon:
  * compiled in here; the DECODER must still be set to complexity >= 5 at

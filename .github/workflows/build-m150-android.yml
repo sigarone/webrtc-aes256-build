@@ -40,11 +40,15 @@ on:
       release_suffix:
         description: "appended to the tag, e.g. a256-dplc-1 (the FULL tag - webrtc-android-m150-<this> - must not already exist)"
         required: true
+      extra_gn_args:
+        description: "extra GN args for an experiment build, e.g. use_thin_lto=true (default: none)"
+        default: ""
 
 env:
   IN_WEBRTC_REF: ${{ github.event.inputs.webrtc_ref }}
   IN_FORK_URL: ${{ github.event.inputs.webrtc_fork_url }}
   IN_SUFFIX: ${{ github.event.inputs.release_suffix }}
+  IN_EXTRA_GN: ${{ github.event.inputs.extra_gn_args }}
   # depot_tools is pinned inside m150/ci/sync.sh itself (reviewed constant,
   # no Actions-variable override - finding #18).
 
@@ -163,7 +167,10 @@ jobs:
         working-directory: /home/runner/webrtc/src
         run: |
           set -euo pipefail
-          GN_ARGS="is_component_build=false rtc_include_tests=false is_debug=false symbol_level=1 rtc_build_examples=false rtc_build_tools=false rtc_libvpx_build_vp9=true rtc_enable_symbol_export=true rtc_use_h264=true use_rtti=true use_clang_modules=false is_java_debug=false treat_warnings_as_errors=false rtc_qaudion_transport_strict=${GN_STRICT}"
+          GN_ARGS="is_component_build=false rtc_include_tests=false is_debug=false symbol_level=1 rtc_build_examples=false rtc_build_tools=false rtc_libvpx_build_vp9=true rtc_enable_symbol_export=true rtc_use_h264=true use_rtti=true use_clang_modules=false is_java_debug=false treat_warnings_as_errors=false rtc_qaudion_transport_strict=${GN_STRICT} optimize_for_size=false"
+          # Experiments only (e.g. use_thin_lto=true); empty by default, charset-checked.
+          case "$IN_EXTRA_GN" in *[!A-Za-z0-9_.=\ -]*) echo "::error::extra_gn_args: charset"; exit 1 ;; esac
+          [ -z "$IN_EXTRA_GN" ] || GN_ARGS="$GN_ARGS $IN_EXTRA_GN"
           echo "GN_ARGS=$GN_ARGS" >> "$GITHUB_ENV"
           vpython3 tools_webrtc/android/build_aar.py \
             --build-dir out/aar \
@@ -171,6 +178,31 @@ jobs:
             --output "$RUNNER_TEMP/raw.aar" \
             --extra-gn-args "$GN_ARGS"
           ls -lh "$RUNNER_TEMP/raw.aar"
+
+      - name: Report compile flags of the call-audio targets (informational, never fails the build)
+        continue-on-error: true
+        working-directory: /home/runner/webrtc/src
+        run: |
+          set +e
+          ARGS=$(find out/aar -name args.gn | head -1)
+          [ -n "$ARGS" ] || { echo "no args.gn found"; exit 0; }
+          OUT=$(dirname "$ARGS")
+          GN=$(ls buildtools/*/gn 2>/dev/null | head -1)
+          {
+            echo "### compile flags (android arm64) - $OUT"
+            echo '```'
+            cat "$ARGS"
+            for a in optimize_for_size use_thin_lto is_high_end_android; do "$GN" args "$OUT" --list=$a --short 2>/dev/null | head -1; done
+            echo '```'
+            for t in //modules/audio_processing:audio_processing //modules/audio_processing/aec3:aec3 //modules/audio_processing/ns:ns \
+                     //modules/audio_processing/agc2/rnn_vad:rnn_vad //common_audio:common_audio_c //modules/audio_coding:neteq \
+                     //modules/audio_coding:webrtc_opus //third_party/opus:opus //api/crypto:frame_crypto_transformer \
+                     //third_party/boringssl:boringssl //third_party/libsrtp:libsrtp //third_party/libvpx:libvpx //third_party/pffft:pffft; do
+              echo "- $t: $("$GN" desc "$OUT" "$t" cflags 2>/dev/null | grep -E -- '^ *-(O[0-9sz]|march|ffast|fno-fast|flto)' | sort -u | tr -s ' \n' ' ')"
+            done
+            echo "- boringssl_asm aarch64 sources: $("$GN" desc "$OUT" //third_party/boringssl:boringssl_asm sources 2>/dev/null | grep -c -E 'aarch64|armv8')"
+            echo "- ldflags lto: $("$GN" desc "$OUT" //sdk/android:libjingle_peerconnection_so ldflags 2>/dev/null | grep -c -- '-flto')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Package (plain passthrough + G1 spot-check)
         run: |

@@ -29,8 +29,8 @@ enhancement. This patch only adds `sources` entries, `include_dirs` and
   - Deep PLC, xiph/opus's own DEEP_PLC_SOURCES (dnn/burg.c, freq.c,
     fargan.c, fargan_data.c, lpcnet_enc.c, lpcnet_plc.c, lpcnet_tables.c,
     nnet.c, nnet_default.c, plc_data.c, parse_lpcnet_weights.c, pitchdnn.c,
-    pitchdnn_data.c) plus dnn/arm/nnet_neon.c (NEON kernels; no runtime
-    dotprod dispatch - single ABI, arm64 only, per the owner's decision).
+    pitchdnn_data.c) plus dnn/arm/nnet_neon.c (NEON kernels, every arm64 core) and, since the
+    dotprod revision below, dnn/arm/nnet_dotprod.c with a run-time check.
   - OSCE, xiph/opus's own OSCE_SOURCES (dnn/osce.c, osce_features.c,
     nndsp.c, lace_data.c, nolace_data.c) MINUS dnn/bbwenet_data.c: I
     grepped the actual vendored osce.c/osce_features.c/nndsp.c/
@@ -130,8 +130,35 @@ current state is:
   with -mavx2 -mfma, chosen at run time by RTCD). Before, AVX2 slots fell back
   to the C kernels.
 
+ARMv8.2 dot-product kernels with run-time detection (arm64). The owner's
+decision was "arm64 only" as the architecture (one ABI, no 32-bit build); it
+did not rule out faster kernels on phones that have them, and an earlier
+revision of this patch misread it as "no runtime dotprod dispatch". Now:
+- opus/BUILD.gn: new source_set opus_dotprod (dnn/arm/nnet_dotprod.c, the only
+  file compiled with -march=armv8.2-a+dotprod), dnn/arm/arm_dnn_map.c (the
+  RTCD table that picks compute_linear_dotprod or compute_linear_neon) and
+  celt/arm/armcpu.c (the run-time CPU query) in the opus target; defines
+  OPUS_HAVE_RTCD and OPUS_ARM_MAY_HAVE_DOTPROD next to the existing
+  OPUS_ARM_PRESUME_AARCH64_NEON_INTR/OPUS_ARM_PRESUME_NEON(_INTR), so the celt
+  and silk NEON intrinsics stay presumed (not dispatched) and only the neural
+  net matrix products are chosen at run time. A core without FEAT_DotProd
+  keeps the NEON kernels.
+- Detection in libopus 1.6.1 (celt/arm/armcpu.c): Linux and Android read the
+  "asimddp" feature of /proc/cpuinfo (not getauxval: the file says reading
+  auxv is not reliable on Android); Apple platforms ask
+  sysctl hw.optional.arm.FEAT_DotProd, so iOS gets the dotprod kernels too
+  on the devices that have the feature (A13 and later; older ones keep NEON).
+- opus/src/celt/arm/armcpu.c: the presumed aarch64 NEON flags are now set also
+  when /proc/cpuinfo cannot be opened (before, they sat inside the branch that
+  opened it, so a process that failed to open the file would have run arch 0,
+  the plain C kernels, once RTCD is on).
+- Int8 dot products accumulate exactly; the float results differ from the NEON
+  path only in rounding order. bench-opus measures decode CPU and the decoder
+  agreement of both paths; gate G12 (m150/gates.sh) checks that the dotprod
+  symbols are in the arm64 binary.
+
 diff --git a/opus/BUILD.gn b/opus/BUILD.gn
-index 3aa8eec83a..b3c8ce92cb 100644
+index 3aa8eec..f86937d 100644
 --- a/opus/BUILD.gn
 +++ b/opus/BUILD.gn
 @@ -10,8 +10,25 @@ use_opus_arm_optimization = current_cpu == "arm" || current_cpu == "arm64"
@@ -168,8 +195,24 @@ index 3aa8eec83a..b3c8ce92cb 100644
    ]
  
    cflags = []
-@@ -113,6 +131,38 @@ config("opus_private_config") {
+@@ -111,8 +129,54 @@ config("opus_private_config") {
+ 
+     if (current_cpu == "arm64") {
        defines += [ "OPUS_ARM_PRESUME_AARCH64_NEON_INTR" ]
++
++      # Q-Audion (P4a): the ARMv8.2 dot-product kernels of the deep-PLC/OSCE
++      # neural nets (dnn/arm/nnet_dotprod.c), chosen at run time. Every arm64
++      # core keeps the NEON kernels (NEON is presumed above); a core that
++      # reports FEAT_DotProd gets compute_linear_dotprod through the RTCD table
++      # of dnn/arm/arm_dnn_map.c. OPUS_HAVE_RTCD only adds the table and the
++      # run-time CPU query (celt/arm/armcpu.c): the celt/silk NEON intrinsics
++      # stay presumed, so their paths do not change.
++      if (use_qaudion_dnn) {
++        defines += [
++          "OPUS_HAVE_RTCD",
++          "OPUS_ARM_MAY_HAVE_DOTPROD",
++        ]
++      }
      }
    }
 +
@@ -207,7 +250,7 @@ index 3aa8eec83a..b3c8ce92cb 100644
  }
  
  config("opus_test_config") {
-@@ -155,6 +205,12 @@ if (use_opus_x86_optimization) {
+@@ -155,6 +219,12 @@ if (use_opus_x86_optimization) {
        "src/silk/x86/VQ_WMat_EC_sse4_1.c",
      ]
  
@@ -220,7 +263,7 @@ index 3aa8eec83a..b3c8ce92cb 100644
      configs -= [ "//build/config/compiler:chromium_code" ]
      configs += [ "//build/config/compiler:no_chromium_code" ]
      configs += [
-@@ -174,6 +230,11 @@ if (use_opus_x86_optimization) {
+@@ -174,6 +244,11 @@ if (use_opus_x86_optimization) {
        "src/silk/x86/NSQ_del_dec_avx2.c",
      ]
  
@@ -232,7 +275,33 @@ index 3aa8eec83a..b3c8ce92cb 100644
      configs -= [ "//build/config/compiler:chromium_code" ]
      configs += [ "//build/config/compiler:no_chromium_code" ]
      configs += [
-@@ -468,6 +529,56 @@ static_library("opus") {
+@@ -194,6 +269,25 @@ if (use_opus_x86_optimization) {
+   }
+ }
+ 
++if (current_cpu == "arm64") {
++  # Q-Audion (P4a): the only file built with dot-product instructions (the
++  # SDOT/UDOT intrinsics need FEAT_DotProd), so no other code of the library
++  # can contain an instruction that a core without it would trap on. It is
++  # reached only through the RTCD table, after the run-time check.
++  source_set("opus_dotprod") {
++    sources = [ "src/dnn/arm/nnet_dotprod.c" ]
++
++    configs -= [ "//build/config/compiler:chromium_code" ]
++    configs += [ "//build/config/compiler:no_chromium_code" ]
++    configs += [
++      ":opus_private_config",
++      ":opus_config",
++    ]
++
++    cflags = [ "-march=armv8.2-a+dotprod" ]
++  }
++}
++
+ # Note: Do not add any defines or include_dirs to this target, those should all
+ # go in the opus_private_config so they can be shared with intrinsic targets.
+ static_library("opus") {
+@@ -468,6 +562,65 @@ static_library("opus") {
        "src/silk/arm/macros_armv5e.h",
      ]
    }
@@ -269,8 +338,12 @@ index 3aa8eec83a..b3c8ce92cb 100644
 +    ]
 +  }
 +
-+  # Deep-PLC/OSCE neural-net kernels per architecture. arm64: NEON, no runtime
-+  # dotprod dispatch (single ABI, per the owner's decision). x64: Chromium
++  # Deep-PLC/OSCE neural-net kernels per architecture. arm64: NEON kernels for
++  # every core plus the ARMv8.2 dot-product kernels (opus_dotprod), picked at
++  # run time (RTCD: dnn/arm/arm_dnn_map.c, CPU query in celt/arm/armcpu.c: Linux
++  # and Android read the "asimddp" feature of /proc/cpuinfo, Apple platforms ask
++  # sysctl hw.optional.arm.FEAT_DotProd); the build is still arm64 only, one ABI.
++  # A core without FEAT_DotProd runs the NEON kernels as before. x64: Chromium
 +  # builds opus with RTCD (OPUS_HAVE_RTCD, SSE2 presumed, SSE4.1 optional), so
 +  # dnn/x86/dnn_x86.h dispatches through DNN_COMPUTE_*_IMPL, defined in
 +  # x86_dnn_map.c; the SSE4.1 kernels are in the opus_sse41 source_set above
@@ -278,7 +351,12 @@ index 3aa8eec83a..b3c8ce92cb 100644
 +  # OPUS_X86_MAY_HAVE_AVX2 (Chromium's v1.6.1 BUILD.gn), so the dispatch table
 +  # names compute_*_avx2 and that file must be linked. Selected at run time.
 +  if (current_cpu == "arm64") {
-+    sources += [ "src/dnn/arm/nnet_neon.c" ]
++    sources += [
++      "src/celt/arm/armcpu.c",
++      "src/dnn/arm/arm_dnn_map.c",
++      "src/dnn/arm/nnet_neon.c",
++    ]
++    deps += [ ":opus_dotprod" ]
 +  }
 +  if (current_cpu == "x64") {
 +    sources += [
@@ -289,3 +367,31 @@ index 3aa8eec83a..b3c8ce92cb 100644
  }
  
  executable("opus_compare") {
+diff --git a/opus/src/celt/arm/armcpu.c b/opus/src/celt/arm/armcpu.c
+index f03408c..42465d1 100644
+--- a/opus/src/celt/arm/armcpu.c
++++ b/opus/src/celt/arm/armcpu.c
+@@ -153,15 +153,18 @@ static opus_uint32 opus_cpu_capabilities(void)
+ # endif
+     }
+ 
++    fclose(cpuinfo);
++  }
++
++  /* Q-Audion (P4a): what an aarch64 core always has is not read from
++   * /proc/cpuinfo; without this a process that cannot open that file would
++   * get arch 0, i.e. the plain C kernels, instead of NEON. */
+ #if defined(OPUS_ARM_PRESUME_AARCH64_NEON_INTR)
+-    flags |= OPUS_CPU_ARM_EDSP_FLAG | OPUS_CPU_ARM_MEDIA_FLAG | OPUS_CPU_ARM_NEON_FLAG;
++  flags |= OPUS_CPU_ARM_EDSP_FLAG | OPUS_CPU_ARM_MEDIA_FLAG | OPUS_CPU_ARM_NEON_FLAG;
+ # if defined(OPUS_ARM_PRESUME_DOTPROD)
+-    flags |= OPUS_CPU_ARM_DOTPROD_FLAG;
++  flags |= OPUS_CPU_ARM_DOTPROD_FLAG;
+ # endif
+ #endif
+-
+-    fclose(cpuinfo);
+-  }
+   return flags;
+ }
+ 

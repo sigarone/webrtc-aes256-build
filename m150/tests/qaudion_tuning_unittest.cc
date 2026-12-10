@@ -11,6 +11,7 @@
  */
 #include "rtc_base/qaudion_tuning.h"
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -27,12 +28,14 @@ class TuningRestorer {
         dec_(qaudion::OpusDecoderComplexity()),
         loss_(qaudion::OpusMinPacketLossPercent()),
         max_rate_(qaudion::OpusEncoderMaxPlaybackRate()),
+        sw3_(qaudion::OpusLossPolicySw3()),
         require_pqc_(qaudion::RequireDtlsPqc()) {}
   ~TuningRestorer() {
     qaudion::SetOpusEncoderComplexity(enc_);
     qaudion::SetOpusDecoderComplexity(dec_);
     qaudion::SetOpusMinPacketLossPercent(loss_);
     qaudion::SetOpusEncoderMaxPlaybackRate(max_rate_);
+    qaudion::SetOpusLossPolicySw3(sw3_);
     qaudion::SetRequireDtlsPqc(require_pqc_);
   }
 
@@ -41,6 +44,7 @@ class TuningRestorer {
   int dec_;
   int loss_;
   int max_rate_;
+  bool sw3_;
   bool require_pqc_;
 };
 
@@ -196,6 +200,107 @@ TEST(QaudionTuning, EncoderMaxPlaybackRateBumpsTheGenerationOnlyOnAChange) {
   // Leaving the limit is a change too: the encoder has to learn about it.
   qaudion::SetOpusEncoderMaxPlaybackRate(-1);
   EXPECT_NE(qaudion::TuningGeneration(), g0);
+}
+
+// P19: the Opus loss-protection policy "sw3".
+TEST(QaudionTuning, LossPolicySw3IsOnByDefaultAndClearable) {
+  TuningRestorer restore;
+  // Nobody called the setter in this process before the first test of the
+  // binary that reads it; the restorer keeps the others honest.
+  qaudion::SetOpusLossPolicySw3(true);
+  EXPECT_TRUE(qaudion::OpusLossPolicySw3());
+  qaudion::SetOpusLossPolicySw3(false);
+  EXPECT_FALSE(qaudion::OpusLossPolicySw3());
+  qaudion::SetOpusLossPolicySw3();
+  EXPECT_TRUE(qaudion::OpusLossPolicySw3());
+}
+
+TEST(QaudionTuning, LossPolicySw3BumpsTheGenerationOncePerChange) {
+  TuningRestorer restore;
+  qaudion::SetOpusLossPolicySw3(true);
+  const uint32_t g0 = qaudion::TuningGeneration();
+  qaudion::SetOpusLossPolicySw3(true);
+  EXPECT_EQ(qaudion::TuningGeneration(), g0);
+  qaudion::SetOpusLossPolicySw3(false);
+  EXPECT_EQ(qaudion::TuningGeneration(), g0 + 1);
+  qaudion::SetOpusLossPolicySw3(false);
+  EXPECT_EQ(qaudion::TuningGeneration(), g0 + 1);
+}
+
+TEST(QaudionTuning, LossPolicySw3AndTheFloorDoNotDisturbEachOther) {
+  TuningRestorer restore;
+  qaudion::SetOpusMinPacketLossPercent(12);
+  qaudion::SetOpusLossPolicySw3(true);
+  EXPECT_EQ(qaudion::OpusMinPacketLossPercent(), 12);
+  qaudion::SetOpusLossPolicySw3(false);
+  EXPECT_EQ(qaudion::OpusMinPacketLossPercent(), 12);
+}
+
+TEST(QaudionTuning, BuildInfoFollowsTheLossPolicy) {
+  TuningRestorer restore;
+  qaudion::SetOpusLossPolicySw3(true);
+  EXPECT_NE(qaudion::BuildInfo().find(" plp_sw3=1"), std::string::npos);
+  qaudion::SetOpusLossPolicySw3(false);
+  EXPECT_NE(qaudion::BuildInfo().find(" plp_sw3=0"), std::string::npos);
+}
+
+// The rule: off below 2 %, on from 4 %, in between the state holds.
+TEST(QaudionTuning, LossPolicySw3StaysOffOnACleanCall) {
+  qaudion::LossPolicySw3 p;
+  EXPECT_EQ(p.Hint(), 0);
+  for (float loss : {0.0f, 0.0f, 0.5f, 1.0f, 3.9f, 0.0f, 2.0f, 3.0f}) {
+    EXPECT_EQ(p.OnReport(loss), 0) << loss;
+  }
+}
+
+TEST(QaudionTuning, LossPolicySw3SwitchesOnAtFourPercentExactly) {
+  qaudion::LossPolicySw3 below;
+  EXPECT_EQ(below.OnReport(3.99f), 0);
+  qaudion::LossPolicySw3 at;
+  EXPECT_EQ(at.OnReport(4.0f), 3);
+  qaudion::LossPolicySw3 high;
+  EXPECT_EQ(high.OnReport(15.0f), 3);
+  EXPECT_EQ(qaudion::LossPolicySw3::kHintOn, 3);
+}
+
+TEST(QaudionTuning, LossPolicySw3ReleasesBelowTwoPercentWithHysteresis) {
+  qaudion::LossPolicySw3 p;
+  EXPECT_EQ(p.OnReport(5.0f), 3);
+  // Instant attack, 0.85 per clean report: 4.25 3.61 3.07 2.61 2.22 are all
+  // still >= 2 %, so the state holds; the sixth clean report (1.88) releases.
+  for (int i = 1; i <= 5; ++i) {
+    EXPECT_EQ(p.OnReport(0.0f), 3) << "clean report " << i;
+  }
+  EXPECT_EQ(p.OnReport(0.0f), 0);
+  // And it stays off in the dead band: 3 % from a released state is < 4 %.
+  EXPECT_EQ(p.OnReport(3.0f), 0);
+  EXPECT_EQ(p.OnReport(3.0f), 0);
+}
+
+TEST(QaudionTuning, LossPolicySw3HoldsInTheBandBetweenTwoAndFourPercent) {
+  qaudion::LossPolicySw3 p;
+  EXPECT_EQ(p.OnReport(8.0f), 3);
+  // Steady 3 %: the estimate falls to 3 and stays there, in the band, on.
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_EQ(p.OnReport(3.0f), 3) << i;
+  }
+  // Steady 1.9 %: the estimate decays to 1.9 < 2, off.
+  int reports = 0;
+  while (p.OnReport(1.9f) == 3 && reports < 50) {
+    ++reports;
+  }
+  EXPECT_EQ(p.Hint(), 0);
+  EXPECT_LT(reports, 50);
+}
+
+TEST(QaudionTuning, LossPolicySw3IgnoresNonsenseInput) {
+  qaudion::LossPolicySw3 p;
+  EXPECT_EQ(p.OnReport(5.0f), 3);
+  EXPECT_EQ(p.OnReport(std::nanf("")), 3);  // ignored, state unchanged
+  EXPECT_EQ(p.OnReport(-7.0f), 3);          // counts as 0 %, one release step
+  qaudion::LossPolicySw3 q;
+  EXPECT_EQ(q.OnReport(1e9f), 3);  // clamped to 100 %
+  EXPECT_LE(q.Estimate(), 100.0f);
 }
 
 // P15: the DTLS post-quantum requirement is no longer one-way.

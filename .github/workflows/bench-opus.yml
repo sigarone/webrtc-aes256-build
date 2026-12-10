@@ -14,7 +14,7 @@ on:
     inputs:
       old_ref:
         description: "git ref of this repo that still carries the 55513e81 pipeline"
-        default: "origin/main"
+        default: "f9ff4d6"
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends python3-numpy
       - name: Prepare the old and the new source trees
         env:
-          OLD_REF: ${{ github.event.inputs.old_ref || 'origin/main' }}
+          OLD_REF: ${{ github.event.inputs.old_ref || 'f9ff4d6' }}
           GH_TOKEN: ${{ github.token }}
         run: bash m150/bench/prepare-trees.sh "$RUNNER_TEMP/trees" "$OLD_REF"
       - name: Build both libraries and the harness
@@ -49,7 +49,26 @@ jobs:
           for v in old new; do JOBS=4 python3 m150/bench/build-variant.py "$RUNNER_TEMP/trees/$v" "$ARCH" "$RUNNER_TEMP/bld-$v"; "$RUNNER_TEMP/bld-$v/opusbench" info; done
       - name: Interop, decoder agreement, CPU per frame
         run: python3 m150/bench/cpu-check.py "$RUNNER_TEMP/bld-old/opusbench" "$RUNNER_TEMP/bld-new/opusbench" "$RUNNER_TEMP/work" "$RUNNER_TEMP/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      # P4a dot-product kernels (arm64 only): the same new tree built once more without them (NEON only), against the
+      # build above, which carries them. Decoder complexity 7 (NoLACE + deep PLC), clean and with loss: PCM agreement,
+      # PESQ/STOI of one decode against the other when the modules install, CPU per 60 ms frame.
+      - name: Dot-product kernels against NEON only (arm64)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq --no-install-recommends python3-dev python3-pip python3-scipy || true
+          python3 -m pip install --break-system-packages -q pesq pystoi || echo "pesq/pystoi not installed: PCM comparison only"
+          JOBS=4 python3 m150/bench/build-variant.py "$RUNNER_TEMP/trees/new" arm64 "$RUNNER_TEMP/bld-new-neon" --no-dotprod
+          grep -m1 -o 'FEAT_DotProd\|asimddp' /proc/cpuinfo | head -1 || echo "runner CPU reports no asimddp"
+          python3 m150/bench/dotprod-check.py "$RUNNER_TEMP/bld-new-neon/opusbench" "$RUNNER_TEMP/bld-new/opusbench" "$RUNNER_TEMP/work-dot" "$RUNNER_TEMP/result-dotprod.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      # P19: which coded modes get in-band FEC at which loss hint (the number sw3 chooses: 0 clean, 3 lossy).
+      - name: LBRR per coded mode and loss hint
+        run: python3 m150/bench/lbrr-matrix.py "$RUNNER_TEMP/bld-new/opusbench" "$RUNNER_TEMP/work-lbrr" "$RUNNER_TEMP/result-lbrr.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-${{ matrix.os }}
-          path: ${{ runner.temp }}/result.json
+          path: |
+            ${{ runner.temp }}/result.json
+            ${{ runner.temp }}/result-dotprod.json
+            ${{ runner.temp }}/result-lbrr.json
+          if-no-files-found: warn

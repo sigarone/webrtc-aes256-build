@@ -1,5 +1,5 @@
 #!/bin/sh
-# gates.sh - binary gates G1-G11 for the M150 builds (Android, iOS, Windows; plan
+# gates.sh - binary gates G1-G12 for the M150 builds (Android, iOS, Windows; plan
 # webrtc-plan.md v2 §2.5). Stops at the FIRST failing gate (fail closed,
 # same convention as ci/assert-no-key-strings.sh: an inconclusive check is a
 # failure, never a pass-by-default).
@@ -160,10 +160,12 @@ gate_ok G2
 # replay window is compiled into every shipped binary. 'Q-AUDION presealed-relay'
 # (P17, api/crypto/presealed_audio_relay.cc) and 'Q-AUDION strict-frames' (P18,
 # frame cryptor and audio channels) prove the relay/tap and the strict frame
-# protection drop paths are compiled in.
+# protection drop paths are compiled in. 'Q-AUDION opus-plp' (P19, the one line
+# per call with the loss-protection policy and the hint changes) proves the
+# sw3 policy is in the encoder.
 # ---------------------------------------------------------------------------
 echo "::group::G3: Q-AUDION self-check lines"
-for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames'; do
+for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames' 'Q-AUDION opus-plp'; do
   any_hit "$lit" || gate_fail "G3 (missing self-check line: $lit)"
 done
 echo "::endgroup::"
@@ -244,6 +246,42 @@ any_hit "$NOLACE_NAME" || gate_fail "G11 (NoLACE weight name '$NOLACE_NAME' not 
 if any_hit 'bbwenet_'; then gate_fail "G11 (OSCE-BWE weights 'bbwenet_' present - P4a does not compile OSCE-BWE in)"; fi
 echo "::endgroup::"
 gate_ok G11
+
+# ---------------------------------------------------------------------------
+# G12 - the ARMv8.2 dot-product kernels of the deep-PLC/OSCE nets (P4a,
+# dnn/arm/nnet_dotprod.c, chosen at run time) are in every arm64 binary. A
+# release binary is stripped, so there is no symbol to look for: the signal is
+# the instruction itself. SDOT/UDOT (vector form) have a fixed encoding
+# (word & 0xBFE0FC00 == 0x0E809400: Q and U are the two masked-out bits), and
+# only that one source file is compiled with +dotprod, so a handful of such
+# words proves the file is in the binary; none means the build fell back to
+# NEON only (or the RTCD table is missing and the linker dropped the file).
+# Both iOS slices (device, simulator) and the Android arm64-v8a .so must carry
+# it. Windows (x64) has no such kernels: skipped.
+# ---------------------------------------------------------------------------
+if [ "$PLATFORM" = windows ]; then
+  echo "G12: skipped on windows (x64)"
+else
+  echo "::group::G12: dot-product kernels present (arm64)"
+  PYG12=""
+  for cand in python3 python py; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'pass' >/dev/null 2>&1; then PYG12=$cand; break; fi
+  done
+  [ -n "$PYG12" ] || gate_fail "G12 (no working python to scan for SDOT/UDOT)"
+  for f in $BINARIES; do
+    "$PYG12" - "$f" <<'PYEOF' || gate_fail "G12 (no SDOT/UDOT instructions in $f: the dot-product kernels of P4a are not in the binary)"
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+n = len(data) // 4 * 4
+words = struct.unpack('<%dI' % (n // 4), data[:n])
+dot = sum(1 for w in words if (w & 0xBFE0FC00) == 0x0E809400)
+print("%s: %d SDOT/UDOT words" % (sys.argv[1], dot))
+sys.exit(0 if dot >= 8 else 1)
+PYEOF
+  done
+  echo "::endgroup::"
+  gate_ok G12
+fi
 
 # ---------------------------------------------------------------------------
 # G5 - no codec internals exported. Android: llvm-nm -D --defined-only must
@@ -415,6 +453,13 @@ elif [ "$PLATFORM" = android ]; then
     grep -a -q -i -F 'QaudionRequireDtlsPqcValue' "$f" 2>/dev/null && found=1
   done
   [ "$found" -eq 1 ] || gate_fail "G8 (no QaudionRequireDtlsPqcValue JNI export in any .so, P15 missing)"
+  # P19: the loss-protection policy switch, in classes.jar and as a JNI export.
+  unzip -p "$CJ" "$PCF_CLASS" | grep -a -q -F 'nativeSetQaudionOpusLossPolicySw3' || gate_fail "G8 (PeerConnectionFactory.class lacks nativeSetQaudionOpusLossPolicySw3, P19 missing)"
+  found=0
+  for f in $BINARIES; do
+    grep -a -q -i -F 'QaudionOpusLossPolicySw3' "$f" 2>/dev/null && found=1
+  done
+  [ "$found" -eq 1 ] || gate_fail "G8 (no QaudionOpusLossPolicySw3 JNI export in any .so, P19 missing)"
 else
   # Several headers match *PeerConnectionFactory* (e.g. ...FactoryOptions.h),
   # so look for the declaration itself in the framework's public headers.
@@ -434,6 +479,13 @@ else
     grep -a -q -F 'setQaudionRequireDtlsPqc:' "$f" 2>/dev/null && found=1
   done
   [ "$found" -eq 1 ] || gate_fail "G8 (selector setQaudionRequireDtlsPqc: not found in any Mach-O slice, P15 missing)"
+  # P19: the loss-protection policy switch.
+  grep -q -F 'setQaudionOpusLossPolicySw3:(BOOL)' "$HDR" || gate_fail "G8 (RTCPeerConnectionFactory.h does not declare setQaudionOpusLossPolicySw3:(BOOL), P19 missing)"
+  found=0
+  for f in $BINARIES; do
+    grep -a -q -F 'setQaudionOpusLossPolicySw3:' "$f" 2>/dev/null && found=1
+  done
+  [ "$found" -eq 1 ] || gate_fail "G8 (selector setQaudionOpusLossPolicySw3: not found in any Mach-O slice, P19 missing)"
 fi
 echo "::endgroup::"
 gate_ok G8

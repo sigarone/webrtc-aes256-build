@@ -91,6 +91,13 @@ T11_FILTER="*QaudionStrict*"
 # takes hold and releases, every packet keeps its size. Spliced into
 # audio_encoder_opus_unittest.cc by m150/ci/apply-tests.py. Both configs.
 T12_FILTER="QaudionOpusBandLimit.*"
+# T22 (P19, Opus loss-protection policy sw3): the real AudioEncoderOpusImpl with
+# the 60 ms / 32 kbps CBR wire policy - hint 0 on a clean call, 3 from 4 %
+# reported loss, released below 2 %, hysteresis in between, the floor and the
+# 20 % ceiling of P5 with the policy off, a switch change in the middle of a
+# call, the hint-change counter, packet size untouched. Same file and splice as
+# T12. The rule itself (QaudionTuning.LossPolicySw3*) is in T6. Both configs.
+T22_FILTER="QaudionOpusLossPolicy.*"
 
 # T13-T17 (U-* upstream fixes): the unit tests of the code those patches touch.
 # T13 (modules_unittests): RTP packetizers, forward error correction, the video packet
@@ -136,7 +143,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
             "T13:modules_unittests:$T13_FILTER" "T14:rtc_unittests:$T14_FILTER" \
             "T15:peerconnection_unittests:$T15_FILTER" "T16:dcsctp_unittests:$T16_FILTER" \
             "T17:common_video_unittests:$T17_FILTER" "T18:modules_tests:$T18_FILTER"             "T19:video_tests:$T19_FILTER" \
-            "T20:rtc_unittests:$T20_FILTER" "T21:audio_engine_tests:$T21_FILTER"; do
+            "T20:rtc_unittests:$T20_FILTER" "T21:audio_engine_tests:$T21_FILTER"             "T22:modules_unittests:$T22_FILTER"; do
   name=${spec%%:*}
   rest=${spec#*:}
   bin=${rest%%:*}
