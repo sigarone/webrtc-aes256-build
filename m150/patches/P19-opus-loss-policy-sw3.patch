@@ -19,7 +19,15 @@ the encoder, the unit tests and the offline harness run the same code):
     first report initialises it;
   - hint 0 while est < 4 %; hint 3 from est >= 4 %; back to 0 only once
     est < 2 %; between 2 and 4 % the previous state holds (hysteresis);
-  - the same for SILK-only and hybrid: the encoder does not look at the mode.
+  - the rule is the same for every coded mode (the encoder does not look at
+    it), but what hint 3 buys depends on the mode: measured on libopus 1.6.1
+    at 32 kbit/s, 60 ms, a SILK-only packet carries in-band FEC (LBRR) at hint
+    3, a hybrid fullband packet carries none (0 of 600 20 ms frames: SILK's
+    LBRR rate threshold rises as the hint falls and the SILK part of a hybrid
+    frame stays under it). So in hybrid the "on" state asks for FEC that
+    libopus does not produce; the study found hybrid nearly indifferent to
+    the policy and sw3 still best or tied there. The per-call line below
+    therefore reports what was really coded and how much of it has LBRR.
 This is the estimator of the harness's "sw3" policy, which produced the numbers
 above. It is NOT the encoder's 10 s ExpFilter smoother (alpha 0.9999 per ms):
 that one needs about 10 s to climb to 4 % even at 10 % loss, so FEC would come
@@ -46,14 +54,17 @@ two onset times.
   * Counters (`qaudion_loss_hint_changes()`, `qaudion_loss_reports()`, public
     for tests) and ONE log line per encoder, when it is destroyed:
     "Q-AUDION opus-plp sw3=1|0 reports=N hint_changes=M hint_pct=H
-    min_loss_pct=F". Numbers only (a transport parameter, no content).
+    min_loss_pct=F silk=A hybrid=B celt=C lbrr_silk=K lbrr_hybrid=L
+    lbrr_celt=M" (A..C: packets per coded mode, K..M: those with LBRR,
+    from opus_packet_has_lbrr via the new WebRtcOpus_PacketHasLbrr in
+    opus_interface.{h,cc}). Numbers only (a transport parameter, no content).
   * With an audio network adaptor attached its own loss values still pass
     through unchanged (the apps do not use it).
 - Java `PeerConnectionFactory.setQaudionOpusLossPolicySw3(boolean)`, ObjC
   `+[RTCPeerConnectionFactory setQaudionOpusLossPolicySw3:(BOOL)]`.
 
 Order: after P18 (it edits text that P5, P8, P13, P15 and P18 added).
-Touches (dir "."): modules/audio_coding/codecs/opus/audio_encoder_opus.{cc,h},
+Touches (dir "."): modules/audio_coding/codecs/opus/audio_encoder_opus.{cc,h}, opus_interface.{cc,h},
 rtc_base/qaudion_tuning.{h,cc}, sdk/android/api/org/webrtc/PeerConnectionFactory.java,
 sdk/android/src/jni/pc/peer_connection_factory.cc,
 sdk/objc/api/peerconnection/RTCPeerConnectionFactory.{h,mm}.
@@ -66,7 +77,7 @@ over the real header. Not verified here: the encoder and the glue compile
 (CI: test-m150-patches).
 
 diff --git a/modules/audio_coding/codecs/opus/audio_encoder_opus.cc b/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
-index fd13650..26371f7 100644
+index fd13650..6d82135 100644
 --- a/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
 +++ b/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
 @@ -103,7 +103,14 @@ constexpr float kMaxPacketLossFraction = 0.2f;
@@ -92,20 +103,30 @@ index fd13650..26371f7 100644
        inst_(nullptr),
        packet_loss_fraction_smoother_(
            std::make_unique<PacketLossFractionSmoother>(
-@@ -461,9 +469,25 @@ AudioEncoderOpusImpl::AudioEncoderOpusImpl(
+@@ -461,9 +469,35 @@ AudioEncoderOpusImpl::AudioEncoderOpusImpl(
  }
  
  AudioEncoderOpusImpl::~AudioEncoderOpusImpl() {
 +  // Q-Audion (P19): one line per encoder (a call has one unless the codec is
-+  // renegotiated): which loss-protection policy was in use at the end and how
-+  // often the loss hint changed. Numbers only (transport parameters, no
-+  // content), so it survives the apps' log redactor.
++  // renegotiated): which loss-protection policy was in use at the end, how
++  // often the loss hint changed, and what the encoder really produced: the
++  // packets per coded mode (SILK-only, hybrid, CELT-only) and, of those, how
++  // many carry LBRR. The hint only asks for in-band FEC; at 32 kbit/s and
++  // 60 ms a SILK-only packet gets LBRR at hint 3, a hybrid one does not.
++  // Numbers only (transport parameters, no content), so it survives the
++  // apps' log redactor.
 +  RTC_LOG(LS_WARNING) << "Q-AUDION opus-plp sw3="
 +                      << (qaudion::OpusLossPolicySw3() ? 1 : 0)
 +                      << " reports=" << qaudion_loss_reports_
 +                      << " hint_changes=" << qaudion_hint_changes_
 +                      << " hint_pct=" << qaudion_hint_pct_
-+                      << " min_loss_pct=" << qaudion::OpusMinPacketLossPercent();
++                      << " min_loss_pct=" << qaudion::OpusMinPacketLossPercent()
++                      << " silk=" << qaudion_tx_packets_[0]
++                      << " hybrid=" << qaudion_tx_packets_[1]
++                      << " celt=" << qaudion_tx_packets_[2]
++                      << " lbrr_silk=" << qaudion_tx_lbrr_[0]
++                      << " lbrr_hybrid=" << qaudion_tx_lbrr_[1]
++                      << " lbrr_celt=" << qaudion_tx_lbrr_[2];
    RTC_CHECK_EQ(0, WebRtcOpus_EncoderFree(inst_));
  }
  
@@ -118,7 +139,7 @@ index fd13650..26371f7 100644
  int AudioEncoderOpusImpl::SampleRateHz() const {
    return config_.sample_rate_hz;
  }
-@@ -551,8 +575,10 @@ void AudioEncoderOpusImpl::OnReceivedUplinkPacketLossFraction(
+@@ -551,8 +585,10 @@ void AudioEncoderOpusImpl::OnReceivedUplinkPacketLossFraction(
    }
    packet_loss_fraction_smoother_->AddSample(uplink_packet_loss_fraction,
                                              env_.clock().CurrentTime());
@@ -131,7 +152,7 @@ index fd13650..26371f7 100644
  }
  
  void AudioEncoderOpusImpl::OnReceivedTargetAudioBitrate(
-@@ -681,7 +707,7 @@ AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
+@@ -681,7 +717,7 @@ AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
      // never lower the effective rate after the floor is lowered.
      SetProjectedPacketLossRate(
          audio_network_adaptor_ ? packet_loss_rate_
@@ -140,7 +161,25 @@ index fd13650..26371f7 100644
      RTC_LOG(LS_WARNING) << "Q-AUDION opus-enc complexity=" << complexity_
                          << " min_loss_pct="
                          << qaudion::OpusMinPacketLossPercent()
-@@ -834,6 +860,7 @@ bool AudioEncoderOpusImpl::RecreateEncoderInstance() {
+@@ -714,6 +750,17 @@ AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
+       });
+   input_buffer_.clear();
+ 
++  // Q-Audion (P19): count the packets per coded mode and those that really
++  // carry in-band FEC (LBRR) for the per-call summary line.
++  if (info.encoded_bytes > 0) {
++    const uint8_t* packet = encoded->data() + (encoded->size() - info.encoded_bytes);
++    const int mode = QaudionTocMode(packet[0]);
++    ++qaudion_tx_packets_[mode];
++    if (WebRtcOpus_PacketHasLbrr(packet, info.encoded_bytes) == 1) {
++      ++qaudion_tx_lbrr_[mode];
++    }
++  }
++
+   // Q-Audion (P13): field confirmation that an app limit on the coded band
+   // reached the bitstream. Only while such a limit is active (a normal call
+   // logs nothing here), once per change of the packet's mode/band, at most
+@@ -834,6 +881,7 @@ bool AudioEncoderOpusImpl::RecreateEncoderInstance() {
    RTC_CHECK_EQ(0,
                 WebRtcOpus_SetPacketLossRate(
                     inst_, static_cast<int32_t>(packet_loss_rate_ * 100 + .5)));
@@ -148,7 +187,7 @@ index fd13650..26371f7 100644
    if (config_.cbr_enabled) {
      RTC_CHECK_EQ(0, WebRtcOpus_EnableCbr(inst_));
    } else {
-@@ -878,6 +905,12 @@ void AudioEncoderOpusImpl::SetProjectedPacketLossRate(float fraction) {
+@@ -878,6 +926,12 @@ void AudioEncoderOpusImpl::SetProjectedPacketLossRate(float fraction) {
      RTC_CHECK_EQ(
          0, WebRtcOpus_SetPacketLossRate(
                 inst_, static_cast<int32_t>(packet_loss_rate_ * 100 + .5)));
@@ -162,7 +201,7 @@ index fd13650..26371f7 100644
  }
  
 diff --git a/modules/audio_coding/codecs/opus/audio_encoder_opus.h b/modules/audio_coding/codecs/opus/audio_encoder_opus.h
-index 1dedc67..3821056 100644
+index 1dedc67..8c69383 100644
 --- a/modules/audio_coding/codecs/opus/audio_encoder_opus.h
 +++ b/modules/audio_coding/codecs/opus/audio_encoder_opus.h
 @@ -34,6 +34,10 @@
@@ -176,7 +215,7 @@ index 1dedc67..3821056 100644
  class AudioEncoderOpusImpl final : public AudioEncoder {
   public:
    // Returns empty if the current bitrate falls within the hysteresis window,
-@@ -108,6 +112,10 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
+@@ -108,6 +112,12 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
  
    // Getters for testing.
    float packet_loss_rate() const { return packet_loss_rate_; }
@@ -184,10 +223,12 @@ index 1dedc67..3821056 100644
 +  // many RTCP loss reports this encoder has seen.
 +  int qaudion_loss_hint_changes() const { return qaudion_hint_changes_; }
 +  int qaudion_loss_reports() const { return qaudion_loss_reports_; }
++  int qaudion_tx_packets(int mode) const { return qaudion_tx_packets_[mode]; }
++  int qaudion_tx_lbrr(int mode) const { return qaudion_tx_lbrr_[mode]; }
    AudioEncoderOpusConfig::ApplicationMode application() const {
      return config_.application;
    }
-@@ -156,6 +164,11 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
+@@ -156,6 +166,11 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
  
    void MaybeUpdateUplinkBandwidth();
  
@@ -199,7 +240,7 @@ index 1dedc67..3821056 100644
    const Environment env_;
    AudioEncoderOpusConfig config_;
    const int payload_type_;
-@@ -166,6 +179,15 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
+@@ -166,6 +181,21 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
    // 1 kbps range.
    std::vector<float> bitrate_multipliers_;
    float packet_loss_rate_;
@@ -212,6 +253,12 @@ index 1dedc67..3821056 100644
 +  int qaudion_hint_pct_ = -1;
 +  int qaudion_hint_changes_ = 0;
 +  int qaudion_loss_reports_ = 0;
++  // Packets this encoder produced per coded mode (0 SILK-only, 1 hybrid,
++  // 2 CELT-only) and how many of them carry LBRR, for the per-call summary:
++  // the hint only asks for in-band FEC, whether a packet has any depends on
++  // the mode (SILK-only at hint 3: yes; hybrid at 32 kbit/s, 60 ms: none).
++  int qaudion_tx_packets_[3] = {0, 0, 0};
++  int qaudion_tx_lbrr_[3] = {0, 0, 0};
    // Q-Audion (M150 hardening, P5): the webrtc::qaudion::TuningGeneration()
    // value last applied to `complexity_` / `packet_loss_rate_`. Written from
    // RecreateEncoderInstance() and EncodeImpl() only, both of which run on
@@ -255,10 +302,10 @@ index d7fdde1..39301a2 100644
  }
  
 diff --git a/rtc_base/qaudion_tuning.h b/rtc_base/qaudion_tuning.h
-index 401ce49..eb938f4 100644
+index 401ce49..665200c 100644
 --- a/rtc_base/qaudion_tuning.h
 +++ b/rtc_base/qaudion_tuning.h
-@@ -74,6 +74,61 @@ int OpusDecoderComplexity();
+@@ -74,6 +74,65 @@ int OpusDecoderComplexity();
  void SetOpusMinPacketLossPercent(int percent);
  int OpusMinPacketLossPercent();
  
@@ -282,8 +329,12 @@ index 401ce49..eb938f4 100644
 +// max(r, 0.85 * est): about 5 s per report at the usual report spacing).
 +// Hint: 0 (LBRR off) until the estimate reaches >= 4 %, then 3; back to 0 only
 +// once the estimate is < 2 %; between 2 and 4 % the previous state holds.
-+// It applies the same way to SILK-only and hybrid, the encoder does not look
-+// at the mode.
++// The rule is the same for every coded mode, the encoder does not look at it;
++// what the hint buys does depend on it: at 32 kbit/s and 60 ms a SILK-only
++// packet carries in-band FEC (LBRR) at hint 3, a hybrid packet carries none
++// (SILK's LBRR rate threshold is not reached), so in hybrid the "on" state
++// asks for FEC that libopus does not produce. The encoder counts the packets
++// and the LBRR packets per mode and reports them in its per-call line.
 +class LossPolicySw3 {
 + public:
 +  static constexpr float kOnPercent = 4.0f;
@@ -400,3 +451,45 @@ index 94a96ff..b031f81 100644
  + (void)setQaudionStrictFrameProtection:(BOOL)enabled {
    webrtc::qaudion::SetStrictFrameProtection(enabled != NO);
  }
+diff --git a/modules/audio_coding/codecs/opus/opus_interface.cc b/modules/audio_coding/codecs/opus/opus_interface.cc
+index e891d31..8a3f138 100644
+--- a/modules/audio_coding/codecs/opus/opus_interface.cc
++++ b/modules/audio_coding/codecs/opus/opus_interface.cc
+@@ -371,6 +371,13 @@ int16_t WebRtcOpus_SetComplexity(OpusEncInst* inst, int32_t complexity) {
+   }
+ }
+ 
++int WebRtcOpus_PacketHasLbrr(const uint8_t* data, size_t length) {
++  if (!data || length == 0 || length > 0x7fffffff) {
++    return -1;
++  }
++  return opus_packet_has_lbrr(data, static_cast<opus_int32>(length));
++}
++
+ int32_t WebRtcOpus_GetBandwidth(OpusEncInst* inst) {
+   if (!inst) {
+     return -1;
+diff --git a/modules/audio_coding/codecs/opus/opus_interface.h b/modules/audio_coding/codecs/opus/opus_interface.h
+index d6f41a4..7091733 100644
+--- a/modules/audio_coding/codecs/opus/opus_interface.h
++++ b/modules/audio_coding/codecs/opus/opus_interface.h
+@@ -313,6 +313,19 @@ int16_t WebRtcOpus_SetComplexity(OpusEncInst* inst, int32_t complexity);
+  */
+ int32_t WebRtcOpus_GetBandwidth(OpusEncInst* inst);
+ 
++/*
++ * WebRtcOpus_PacketHasLbrr(...)
++ *
++ * Q-Audion (P19): whether an Opus packet carries in-band FEC (LBRR) frames,
++ * libopus's opus_packet_has_lbrr(). Reads the packet only; used for the
++ * per-call summary of the loss-protection policy.
++ *
++ * Return value              :  1 - the packet has LBRR
++ *                              0 - it has not (also CELT-only packets)
++ *                             -1 - error
++ */
++int WebRtcOpus_PacketHasLbrr(const uint8_t* data, size_t length);
++
+ /*
+  * WebRtcOpus_SetBandwidth(...)
+  *

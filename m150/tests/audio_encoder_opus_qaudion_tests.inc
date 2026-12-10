@@ -363,3 +363,21 @@ TEST_F(QaudionOpusLossPolicy, BitrateAndPacketSizeAreNotTouched) {
   EXPECT_EQ(bytes_clean, 32000u / 8 * 60 / 1000);
   EXPECT_EQ(bytes_lossy, 32000u / 8 * 60 / 1000);
 }
+
+TEST_F(QaudionOpusLossPolicy, TheEncoderCountsItsPacketsPerCodedModeAndTheOnesWithLbrr) {
+  qaudion::SetOpusLossPolicySw3(true);
+  auto encoder = MakeWireEncoder();
+  encoder->OnReceivedUplinkPacketLossFraction(0.10f);  // hint 3: FEC is asked for
+  for (int block = 0; block < 60; ++block) {           // 10 packets of 60 ms
+    EncodeOneBlock(*encoder);
+  }
+  int packets = 0;
+  for (int mode = 0; mode < 3; ++mode) {
+    EXPECT_GE(encoder->qaudion_tx_packets(mode), 0);
+    EXPECT_LE(encoder->qaudion_tx_lbrr(mode), encoder->qaudion_tx_packets(mode));
+    packets += encoder->qaudion_tx_packets(mode);
+  }
+  EXPECT_EQ(packets, 10);
+  // CELT-only packets never carry LBRR.
+  EXPECT_EQ(encoder->qaudion_tx_lbrr(2), 0);
+}
