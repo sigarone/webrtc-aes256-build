@@ -20,14 +20,17 @@ the encoder, the unit tests and the offline harness run the same code):
   - hint 0 while est < 4 %; hint 3 from est >= 4 %; back to 0 only once
     est < 2 %; between 2 and 4 % the previous state holds (hysteresis);
   - the rule is the same for every coded mode (the encoder does not look at
-    it), but what hint 3 buys depends on the mode: measured on libopus 1.6.1
-    at 32 kbit/s, 60 ms, a SILK-only packet carries in-band FEC (LBRR) at hint
-    3, a hybrid fullband packet carries none (0 of 600 20 ms frames: SILK's
-    LBRR rate threshold rises as the hint falls and the SILK part of a hybrid
-    frame stays under it). So in hybrid the "on" state asks for FEC that
-    libopus does not produce; the study found hybrid nearly indifferent to
-    the policy and sw3 still best or tied there. The per-call line below
-    therefore reports what was really coded and how much of it has LBRR.
+    it). The hint only asks libopus for in-band FEC; whether a packet really
+    carries LBRR depends on the mode, the signal and SILK's LBRR rate
+    threshold. A firmware measurement on libopus 1.6.1 found no LBRR in hybrid
+    fullband frames at hint 3 (0 of 600 20 ms frames, 32 kbit/s, 60 ms);
+    m150/bench/lbrr-matrix.py (synthetic voiced signal, per 60 ms packet, run
+    by bench-opus on the arm64 runner) finds LBRR in 289 of 500 hybrid packets
+    at hints 1-5 and 387 of 500 at 10-20, 0 at hint 0, and in 425 of 500
+    SILK-only wideband packets at hints 1-5. The two disagree (signal, frame
+    against packet granularity); nothing here claims that hybrid gets FEC at
+    hint 3. The per-call line below therefore reports what was really coded
+    and how much of it has LBRR.
 This is the estimator of the harness's "sw3" policy, which produced the numbers
 above. It is NOT the encoder's 10 s ExpFilter smoother (alpha 0.9999 per ms):
 that one needs about 10 s to climb to 4 % even at 10 % loss, so FEC would come
@@ -77,7 +80,7 @@ over the real header. Not verified here: the encoder and the glue compile
 (CI: test-m150-patches).
 
 diff --git a/modules/audio_coding/codecs/opus/audio_encoder_opus.cc b/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
-index fd13650..6d82135 100644
+index fd13650..969d717 100644
 --- a/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
 +++ b/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
 @@ -103,7 +103,14 @@ constexpr float kMaxPacketLossFraction = 0.2f;
@@ -111,8 +114,8 @@ index fd13650..6d82135 100644
 +  // renegotiated): which loss-protection policy was in use at the end, how
 +  // often the loss hint changed, and what the encoder really produced: the
 +  // packets per coded mode (SILK-only, hybrid, CELT-only) and, of those, how
-+  // many carry LBRR. The hint only asks for in-band FEC; at 32 kbit/s and
-+  // 60 ms a SILK-only packet gets LBRR at hint 3, a hybrid one does not.
++  // many carry LBRR. The hint only asks for in-band FEC; whether a packet has
++  // any depends on the mode and the signal, so this is what tells.
 +  // Numbers only (transport parameters, no content), so it survives the
 +  // apps' log redactor.
 +  RTC_LOG(LS_WARNING) << "Q-AUDION opus-plp sw3="
@@ -201,7 +204,7 @@ index fd13650..6d82135 100644
  }
  
 diff --git a/modules/audio_coding/codecs/opus/audio_encoder_opus.h b/modules/audio_coding/codecs/opus/audio_encoder_opus.h
-index 1dedc67..8c69383 100644
+index 1dedc67..c9a5764 100644
 --- a/modules/audio_coding/codecs/opus/audio_encoder_opus.h
 +++ b/modules/audio_coding/codecs/opus/audio_encoder_opus.h
 @@ -34,6 +34,10 @@
@@ -256,7 +259,7 @@ index 1dedc67..8c69383 100644
 +  // Packets this encoder produced per coded mode (0 SILK-only, 1 hybrid,
 +  // 2 CELT-only) and how many of them carry LBRR, for the per-call summary:
 +  // the hint only asks for in-band FEC, whether a packet has any depends on
-+  // the mode (SILK-only at hint 3: yes; hybrid at 32 kbit/s, 60 ms: none).
++  // the coded mode and the signal.
 +  int qaudion_tx_packets_[3] = {0, 0, 0};
 +  int qaudion_tx_lbrr_[3] = {0, 0, 0};
    // Q-Audion (M150 hardening, P5): the webrtc::qaudion::TuningGeneration()
@@ -302,10 +305,10 @@ index d7fdde1..39301a2 100644
  }
  
 diff --git a/rtc_base/qaudion_tuning.h b/rtc_base/qaudion_tuning.h
-index 401ce49..665200c 100644
+index 401ce49..be822fd 100644
 --- a/rtc_base/qaudion_tuning.h
 +++ b/rtc_base/qaudion_tuning.h
-@@ -74,6 +74,65 @@ int OpusDecoderComplexity();
+@@ -74,6 +74,66 @@ int OpusDecoderComplexity();
  void SetOpusMinPacketLossPercent(int percent);
  int OpusMinPacketLossPercent();
  
@@ -329,11 +332,12 @@ index 401ce49..665200c 100644
 +// max(r, 0.85 * est): about 5 s per report at the usual report spacing).
 +// Hint: 0 (LBRR off) until the estimate reaches >= 4 %, then 3; back to 0 only
 +// once the estimate is < 2 %; between 2 and 4 % the previous state holds.
-+// The rule is the same for every coded mode, the encoder does not look at it;
-+// what the hint buys does depend on it: at 32 kbit/s and 60 ms a SILK-only
-+// packet carries in-band FEC (LBRR) at hint 3, a hybrid packet carries none
-+// (SILK's LBRR rate threshold is not reached), so in hybrid the "on" state
-+// asks for FEC that libopus does not produce. The encoder counts the packets
++// The rule is the same for every coded mode, the encoder does not look at it.
++// The hint only asks libopus for in-band FEC: whether a packet really carries
++// LBRR depends on the coded mode, the signal and SILK's LBRR rate threshold
++// (a firmware measurement found no LBRR at all in hybrid frames at hint 3,
++// 32 kbit/s, 60 ms; the synthetic-signal matrix of m150/bench/lbrr-matrix.py
++// finds it in about 58 % of hybrid packets). So the encoder counts the packets
 +// and the LBRR packets per mode and reports them in its per-call line.
 +class LossPolicySw3 {
 + public:
