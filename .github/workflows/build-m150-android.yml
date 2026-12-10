@@ -180,6 +180,7 @@ jobs:
           ls -lh "$RUNNER_TEMP/raw.aar"
 
       - name: Report compile flags of the call-audio targets (informational, never fails the build)
+        continue-on-error: true
         working-directory: /home/runner/webrtc/src
         run: |
           set +e

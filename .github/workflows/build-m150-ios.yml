@@ -186,7 +186,8 @@ jobs:
             "$RUNNER_TEMP/webrtc/src/third_party/boringssl/src/include/openssl/ssl.h"
 
       - name: Report compile flags of the call-audio targets (informational, never fails the build)
-        working-directory: ${{ env.WORKDIR }}/src
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/webrtc/src
         run: |
           set +e
           ARGS=$(find out_ios_libs -name args.gn | head -1)
