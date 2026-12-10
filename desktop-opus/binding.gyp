@@ -27,8 +27,17 @@
 #     CELT_SOURCES, not SIMD/RTCD either) and does not exist in the pinned
 #     commit's tree — MSBuild's C1083 on that path was the tell. Removed.
 #
-# No SIMD sources and no OPUS_HAVE_RTCD, matching the private repo and iOS/
-# Android: the DNN and codec kernels resolve to plain C on every platform.
+# x64: SIMD kernels with run-time CPU detection (config.h: OPUS_HAVE_RTCD,
+# SSE/SSE2 presumed, SSE4.1 and AVX2 detected), as Chromium builds libopus for
+# the phones' x64 targets. Each ISA-specific source file is compiled in its own
+# static library with its own flags (opus_sse41, opus_avx2; MSVC: /arch:AVX2
+# only there), so no other code of the addon can contain an instruction that an
+# older CPU would trap on. The file lists are xiph/opus's own *_SOURCES_SSE /
+# SSE2 / SSE4_1 / AVX2 and DNN_SOURCES_* of v1.6.1 (celt_sources.mk,
+# silk_sources.mk, lpcnet_sources.mk). Other architectures: plain C as before.
+# Link-time code generation: node-gyp's common.gypi already sets
+# WholeProgramOptimization / LinkTimeCodeGeneration for Release on MSVC (/GL,
+# /LTCG), so the addon is built with them; the build log is where to check.
 {
   "targets": [
     {
@@ -196,6 +205,21 @@
         # compiled but unused (ENABLE_OSCE_BWE is not defined): see config.h
         "opus/dnn/bbwenet_data.c",
       ],
+      "conditions": [
+        [ "target_arch=='x64'", {
+          "sources": [
+            "opus/celt/x86/x86cpu.c",
+            "opus/celt/x86/x86_celt_map.c",
+            "opus/celt/x86/pitch_sse.c",
+            "opus/celt/x86/pitch_sse2.c",
+            "opus/celt/x86/vq_sse2.c",
+            "opus/silk/x86/x86_silk_map.c",
+            "opus/dnn/x86/x86_dnn_map.c",
+            "opus/dnn/x86/nnet_sse2.c",
+          ],
+          "dependencies": [ "opus_sse41", "opus_avx2" ]
+        } ]
+      ],
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")",
         ".",
@@ -224,6 +248,58 @@
         "VCCLCompilerTool": {
           "ExceptionHandling": 0,
           "Optimization": 2,
+          "PreprocessorDefinitions": [ "_CRT_SECURE_NO_WARNINGS", "_USE_MATH_DEFINES" ]
+        }
+      }
+    },
+
+    # SSE4.1 kernels: one static library, compiled with -msse4.1 (MSVC needs no flag for the SSE4.1 intrinsics).
+    {
+      "target_name": "opus_sse41",
+      "type": "static_library",
+      "conditions": [
+        [ "target_arch=='x64'", {
+          "sources": [
+            "opus/celt/x86/pitch_sse4_1.c",
+            "opus/celt/x86/celt_lpc_sse4_1.c",
+            "opus/silk/x86/NSQ_sse4_1.c",
+            "opus/silk/x86/NSQ_del_dec_sse4_1.c",
+            "opus/silk/x86/VAD_sse4_1.c",
+            "opus/silk/x86/VQ_WMat_EC_sse4_1.c",
+            "opus/dnn/x86/nnet_sse4_1.c"
+          ],
+          "cflags_c": [ "-std=c99", "-O3", "-msse4.1", "-fvisibility=hidden" ]
+        } ]
+      ],
+      "defines": [ "HAVE_CONFIG_H", "OPUS_BUILD" ],
+      "include_dirs": [ ".", "opus", "opus/include", "opus/celt", "opus/silk", "opus/silk/float", "opus/src", "opus/dnn" ],
+      "xcode_settings": { "OTHER_CFLAGS": [ "-msse4.1" ] },
+      "msvs_settings": {
+        "VCCLCompilerTool": { "Optimization": 2, "PreprocessorDefinitions": [ "_CRT_SECURE_NO_WARNINGS", "_USE_MATH_DEFINES" ] }
+      }
+    },
+    # AVX2 kernels: one static library, compiled with AVX2 + FMA (MSVC: /arch:AVX2). Reached only after the run-time check.
+    {
+      "target_name": "opus_avx2",
+      "type": "static_library",
+      "conditions": [
+        [ "target_arch=='x64'", {
+          "sources": [
+            "opus/celt/x86/pitch_avx.c",
+            "opus/silk/x86/NSQ_del_dec_avx2.c",
+            "opus/silk/float/x86/inner_product_FLP_avx2.c",
+            "opus/dnn/x86/nnet_avx2.c"
+          ],
+          "cflags_c": [ "-std=c99", "-O3", "-mavx2", "-mfma", "-fvisibility=hidden" ]
+        } ]
+      ],
+      "defines": [ "HAVE_CONFIG_H", "OPUS_BUILD" ],
+      "include_dirs": [ ".", "opus", "opus/include", "opus/celt", "opus/silk", "opus/silk/float", "opus/src", "opus/dnn" ],
+      "xcode_settings": { "OTHER_CFLAGS": [ "-mavx2", "-mfma" ] },
+      "msvs_settings": {
+        "VCCLCompilerTool": {
+          "Optimization": 2,
+          "AdditionalOptions": [ "/arch:AVX2" ],
           "PreprocessorDefinitions": [ "_CRT_SECURE_NO_WARNINGS", "_USE_MATH_DEFINES" ]
         }
       }

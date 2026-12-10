@@ -331,12 +331,19 @@ class Decoder : public Napi::ObjectWrap<Decoder> {
   int initial_complexity_ = 5;
 };
 
+#if defined(OPUS_HAVE_RTCD) && defined(OPUS_X86_MAY_HAVE_AVX2)
+extern "C" int opus_select_arch(void);  // celt/x86/x86cpu.c: 0 C, 1 SSE, 2 SSE2, 3 SSE4.1, 4 AVX2
+#endif
+
 // Reports what the BINARY can do, not what the source says it should — same
 // philosophy as the private repo's BuildInfo(), extended with `osceCompiled`.
 Napi::Value BuildInfo(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   Napi::Object o = Napi::Object::New(env);
   o.Set("version", Napi::String::New(env, opus_get_version_string()));
+#if defined(OPUS_HAVE_RTCD) && defined(OPUS_X86_MAY_HAVE_AVX2)
+  o.Set("x86Arch", Napi::Number::New(env, opus_select_arch()));
+#endif
 #ifdef ENABLE_DEEP_PLC
   o.Set("deepPlcCompiled", Napi::Boolean::New(env, true));
 #else
