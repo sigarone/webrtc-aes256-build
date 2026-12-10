@@ -14,7 +14,7 @@ on:
     inputs:
       old_ref:
         description: "git ref of this repo that still carries the 55513e81 pipeline"
-        default: "origin/main"
+        default: "f9ff4d6"
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends python3-numpy
       - name: Prepare the old and the new source trees
         env:
-          OLD_REF: ${{ github.event.inputs.old_ref || 'origin/main' }}
+          OLD_REF: ${{ github.event.inputs.old_ref || 'f9ff4d6' }}
           GH_TOKEN: ${{ github.token }}
         run: bash m150/bench/prepare-trees.sh "$RUNNER_TEMP/trees" "$OLD_REF"
       - name: Build both libraries and the harness
