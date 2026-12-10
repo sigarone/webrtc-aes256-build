@@ -41,6 +41,9 @@ on:
       release_suffix:
         description: "appended to the tag, e.g. osce-1 (the FULL tag - desktop-opus-<this> - must not already exist)"
         required: true
+      dry_run:
+        description: "true = build, gate and measure, publish nothing (default false)"
+        default: "false"
       opus_commit:
         description: "xiph/opus commit to build (40 hex chars) - default is the exact commit the phone (M150) builds already use, see desktop-opus/PINS.md"
         default: "22244de5a79bd1d6d623c32e72bf1954b56235be"
@@ -309,7 +312,7 @@ jobs:
 
   publish:
     needs: [precheck, build]
-    if: ${{ !cancelled() && needs.precheck.result == 'success' && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.precheck.result == 'success' && needs.build.result == 'success' && github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
