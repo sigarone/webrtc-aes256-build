@@ -71,6 +71,11 @@ third_party P4a-opus-dnn-osce-build.patch
 # Opus glue, the frame cryptor) built for speed (-O3) in release builds.
 . P20-call-audio-optimize-speed.patch
 #
+# P21: a signalled video receive stream keeps its sink across a receive stream
+# rebuild (media/engine/webrtc_video_engine.cc, media/engine/webrtc_video_engine.h
+# and pc/video_rtp_receiver.cc; no other patch of the series touches them).
+. P21-video-receive-keeps-sink.patch
+#
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
 # header of each file gives the upstream commit, its subject and any adaptation.

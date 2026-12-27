@@ -1,0 +1,135 @@
+Video receive: a signalled stream keeps its sink across a receive stream rebuild.
+
+Two engine faults left a signalled video receive stream without a sink, so the
+call decoded every frame of the peer and rendered none.
+
+1. The receive channel (media/engine/webrtc_video_engine.cc). A packet of a
+   signalled SSRC whose sink was no longer valid (the inner receive stream had
+   just been rebuilt and the new sink was still on its way to the demuxer, which
+   is updated by tasks posted to the network thread) reached
+   MaybeCreateDefaultReceiveStream. That function went on to
+   ReCreateDefaultReceiveStream, where AddRecvStream(default_stream=true) fails
+   because the SSRC is signalled, and SetSink(ssrc, default_sink_) then ran
+   anyway with a null default sink: the signalled stream lost its sink for the
+   rest of the call. Now (a) a packet whose SSRC belongs to a signalled stream
+   makes MaybeCreateDefaultReceiveStream return true, which makes the call
+   object resolve the sink again once on the network thread, behind the posted
+   demuxer updates, and creates nothing; the retransmission and error-correction
+   payload types and unknown SSRCs keep their existing handling; (b)
+   ReCreateDefaultReceiveStream returns as soon as AddRecvStream fails, before
+   the playout-delay and sink calls. Each new early return logs one fixed line
+   at WARNING.
+
+2. The receiver object (pc/video_rtp_receiver.cc). The restart function
+   returned early when the signalled SSRC was unchanged. A receive stream that
+   was removed and signalled again with the same SSRC, or a replaced media
+   channel, is a new stream that starts with no sink and no frame transformer
+   or decryptor of its own (the channel gives a new signalled stream none), and
+   the early return never gave it any. The early return now applies, for the
+   unchanged SSRC, what the non-early path applies (frame transformer, frame
+   decryptor, base minimum playout delay) and sets the sink last, so that no
+   frame reaches the track before the frame protection is in place; the
+   encoded sink and the rest stay as they were. The receive stream skips a
+   frame transformer it already holds (media/engine/webrtc_video_engine.cc), so
+   repeated renegotiations do not rebuild its transform delegate. The doc
+   comment of MaybeCreateDefaultReceiveStream in the header describes the new
+   meaning of its return value.
+
+diff --git a/media/engine/webrtc_video_engine.cc b/media/engine/webrtc_video_engine.cc
+index 7d5a68d..c31daea 100644
+--- a/media/engine/webrtc_video_engine.cc
++++ b/media/engine/webrtc_video_engine.cc
+@@ -3391,6 +3391,23 @@ bool WebRtcVideoReceiveChannel::MaybeCreateDefaultReceiveStream(
+     // BWE has already been notified of this received packet.
+     return false;
+   }
++
++  // The SSRC belongs to a signalled (not default) receive stream. Its packet
++  // sink was not valid when the call object tried to deliver the packet: the
++  // inner receive stream was just rebuilt (for example after a change of the
++  // receive codecs) and the new sink is not yet known to the demuxer. A
++  // default stream cannot be created for a signalled SSRC; trying it would end
++  // with the signalled stream losing its sink. Report the packet as handled so
++  // that the call object resolves the sink once more, after the demuxer
++  // updates that were posted to the network thread before this retry.
++  auto signalled_stream = receive_streams_.find(packet.Ssrc());
++  if (signalled_stream != receive_streams_.end() &&
++      !signalled_stream->second->IsDefaultStream()) {
++    RTC_LOG(LS_WARNING) << "Packet of a signalled video stream arrived during "
++                           "a receive stream rebuild; delivery retried.";
++    return true;
++  }
++
+   // Ignore unknown ssrcs if we recently created an unsignalled receive
+   // stream since this shouldn't happen frequently. Getting into a state
+   // of creating decoders on every packet eats up processing time (e.g.
+@@ -3435,6 +3452,10 @@ void WebRtcVideoReceiveChannel::ReCreateDefaultReceiveStream(
+                    << ".";
+   if (!AddRecvStream(sp, /*default_stream=*/true)) {
+     RTC_LOG(LS_WARNING) << "Could not create default receive stream.";
++    // Nothing was created: leave the sink of any existing stream untouched.
++    RTC_LOG(LS_WARNING)
++        << "Default video receive stream not created; existing sink kept.";
++    return;
+   }
+ 
+   // SSRC 0 returns default_recv_base_minimum_delay_ms.
+@@ -4104,6 +4125,9 @@ void WebRtcVideoReceiveChannel::WebRtcVideoReceiveStream::GenerateKeyFrame() {
+ void WebRtcVideoReceiveChannel::WebRtcVideoReceiveStream::
+     SetDepacketizerToDecoderFrameTransformer(
+         scoped_refptr<FrameTransformerInterface> frame_transformer) {
++  // Already set: do not rebuild the transform delegate of the stream.
++  if (config_.frame_transformer == frame_transformer)
++    return;
+   config_.frame_transformer = frame_transformer;
+   if (stream_)
+     stream_->SetDepacketizerToDecoderFrameTransformer(frame_transformer);
+diff --git a/media/engine/webrtc_video_engine.h b/media/engine/webrtc_video_engine.h
+index 33ee3ee..e1cda04 100644
+--- a/media/engine/webrtc_video_engine.h
++++ b/media/engine/webrtc_video_engine.h
+@@ -588,7 +588,9 @@ class WebRtcVideoReceiveChannel : public MediaChannelUtil,
+ 
+   // Expected to be invoked once per packet that belongs to this channel that
+   // can not be demuxed.
+-  // Returns true if a new default stream has been created.
++  // Returns true if the packet should be delivered again: a default stream
++  // has been created, or the SSRC belongs to a signalled stream whose sink is
++  // being rebuilt.
+   bool MaybeCreateDefaultReceiveStream(const RtpPacketReceived& parsed_packet)
+       RTC_EXCLUSIVE_LOCKS_REQUIRED(thread_checker_);
+   void ReCreateDefaultReceiveStream(uint32_t ssrc,
+diff --git a/pc/video_rtp_receiver.cc b/pc/video_rtp_receiver.cc
+index 7794507..941c9b3 100644
+--- a/pc/video_rtp_receiver.cc
++++ b/pc/video_rtp_receiver.cc
+@@ -175,8 +175,28 @@ void VideoRtpReceiver::GetRestartFunctionForMediaChannel_w(
+   const bool encoded_sink_enabled = saved_encoded_sink_enabled_;
+ 
+   if (state != MediaSourceInterface::kInitializing) {
+-    if (ssrc == signaled_ssrc_)
++    if (ssrc == signaled_ssrc_) {
++      // The binding is unchanged, but the receive stream of this ssrc may be
++      // a new one (the ssrc was removed from the media section and signalled
++      // again, or the media channel was replaced) and a new stream starts
++      // with neither frame transformer, frame decryptor nor sink. Apply them
++      // again, the sink last, so that no frame reaches the track before the
++      // frame protection is in place. The channel skips a transformer that
++      // the stream already has.
++      if (frame_transformer_) {
++        media_channel_->SetDepacketizerToDecoderFrameTransformer(
++            signaled_ssrc_.value_or(0), frame_transformer_);
++      }
++      if (signaled_ssrc_) {
++        if (frame_decryptor_) {
++          media_channel_->SetFrameDecryptor(*signaled_ssrc_, frame_decryptor_);
++        }
++        media_channel_->SetBaseMinimumPlayoutDelayMs(*signaled_ssrc_,
++                                                     delay_.GetMs());
++      }
++      SetSink(source_->sink());
+       return;
++    }
+ 
+     // Disconnect from a previous ssrc.
+     SetSink(nullptr);
