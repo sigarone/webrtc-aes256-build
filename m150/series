@@ -141,3 +141,8 @@ third_party/libyuv libyuv-limits-include.patch
 # Pins javac's --release from 21 to 17 (Android classes.jar was shipping
 # Java 21 class files, breaking JVM unit tests on the app's JDK 17).
 build P10-java-release-17.patch
+#
+# P22: GN arg thin_lto_link_opt_level for the 'build' repo (default 0 = no change).
+# use_thin_lto=true alone links every target with --lto-O0, i.e. no inlining after
+# the cross-module import; the build recipes (whole_program_opt) set the arg to 2.
+build P22-thin-lto-link-opt-level.patch
