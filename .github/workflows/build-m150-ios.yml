@@ -228,8 +228,11 @@ jobs:
             for a in use_thin_lto thin_lto_link_opt_level is_official_build chrome_pgo_phase is_cfi use_lld symbol_level optimize_for_size enable_dsyms enable_stripping; do "$GN" args "$OUT" --list=$a --short 2>/dev/null | head -1; done
             echo "thinlto-cache entries (non-zero = the LTO backend ran at the link): $(find "$OUT" -maxdepth 2 -type d -name thinlto-cache -exec sh -c 'ls "$1" | wc -l' _ {} \; | tr '\n' ' ')"
             echo "link rule: $(grep -m1 -A8 '^rule solink$' "$OUT/toolchain.ninja" 2>/dev/null | grep -m1 'command =' | cut -c1-500)"
-            for f in $(grep -rlE --include='*.ninja' '^build [^:]*: (solink|link|solink_module)( |$)' "$OUT/obj" 2>/dev/null | head -3); do
-              echo "- link of ${f#$OUT/} (LTO and optimisation flags of the generated ninja file): $(grep -m1 '^ldflags = ' "$f" | tr ' ' '\n' | grep -E -- '^(-flto|-Wl,--lto-O|-Wl,-mllvm,-import-instr-limit|-Wl,-mllvm,-inlinehint-threshold|-Wl,--thinlto-jobs|-fwhole-program-vtables)' | sort -u | tr '\n' ' ')"
+            # The link flags come from gn desc of the framework targets: in a generated ninja file the
+            # ldflags line sits indented under its build statement, so a line-start match finds nothing.
+            for t in $("$GN" ls "$OUT" '//sdk:*' 2>/dev/null | grep -E 'framework_objc' | head -12); do
+              fl=$("$GN" desc "$OUT" "$t" ldflags 2>/dev/null | tr -s ' ' '\n' | grep -E -- '^(-flto|-Wl,--lto-O|-Wl,-mllvm,-import-instr-limit|-Wl,-mllvm,-inlinehint-threshold|-Wl,--thinlto-jobs|-fwhole-program-vtables|-Wl,-mllvm,-enable-ml-inliner|-Wl,-mllvm,-ml-inliner)' | sort -u | tr '\n' ' ')
+              [ -z "$fl" ] || echo "- link flags of $t: $fl"
             done
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
