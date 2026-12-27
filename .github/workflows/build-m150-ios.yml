@@ -230,9 +230,15 @@ jobs:
             echo "link rule: $(grep -m1 -A8 '^rule solink$' "$OUT/toolchain.ninja" 2>/dev/null | grep -m1 'command =' | cut -c1-500)"
             # The link flags come from gn desc of the framework targets: in a generated ninja file the
             # ldflags line sits indented under its build statement, so a line-start match finds nothing.
-            for t in $("$GN" ls "$OUT" '//sdk:*' 2>/dev/null | grep -E 'framework_objc' | head -12); do
+            for t in $("$GN" ls "$OUT" '//sdk:*' 2>/dev/null | grep -E 'framework_objc'); do
               fl=$("$GN" desc "$OUT" "$t" ldflags 2>/dev/null | tr -s ' ' '\n' | grep -E -- '^(-flto|-Wl,--lto-O|-Wl,-mllvm,-import-instr-limit|-Wl,-mllvm,-inlinehint-threshold|-Wl,--thinlto-jobs|-fwhole-program-vtables|-Wl,-mllvm,-enable-ml-inliner|-Wl,-mllvm,-ml-inliner)' | sort -u | tr '\n' ' ')
               [ -z "$fl" ] || echo "- link flags of $t: $fl"
+            done
+            # Second source: the generated ninja file of the framework's link step (output obj/sdk/WebRTC);
+            # its ldflags line is indented under the build statement.
+            for f in $(grep -rlE --include='*.ninja' '^build obj/sdk/WebRTC( |:)' "$OUT/obj" 2>/dev/null | head -2); do
+              fl=$(grep -m1 -E '^[[:space:]]+ldflags = ' "$f" | tr -s ' ' '\n' | grep -E -- '^(-flto|-Wl,--lto-O|-Wl,-mllvm,-import-instr-limit|-Wl,-mllvm,-inlinehint-threshold|-Wl,--thinlto-jobs|-fwhole-program-vtables)' | sort -u | tr '\n' ' ')
+              [ -z "$fl" ] || echo "- link flags in ${f#$OUT/}: $fl"
             done
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
