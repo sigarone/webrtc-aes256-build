@@ -26,11 +26,16 @@ on:
       release_suffix:
         description: "appended to the tag, e.g. a256-dplc-1 (the FULL tag - webrtc-ios-m150-<this> - must not already exist)"
         required: true
+      whole_program_opt:
+        description: "whole-program optimisation: ThinLTO with an optimising link (--lto-O2) for the framework (default on; false = the build as before, for a comparison)"
+        type: boolean
+        default: true
 
 env:
   IN_WEBRTC_REF: ${{ github.event.inputs.webrtc_ref }}
   IN_FORK_URL: ${{ github.event.inputs.webrtc_fork_url }}
   IN_SUFFIX: ${{ github.event.inputs.release_suffix }}
+  IN_WPO: ${{ github.event.inputs.whole_program_opt }}
   # depot_tools is pinned inside m150/ci/sync.sh itself (reviewed constant,
   # no Actions-variable override - finding #18).
   MIN_IOS_SDK: "26.5"
@@ -53,6 +58,7 @@ jobs:
           case "$IN_WEBRTC_REF" in ''|*[!A-Za-z0-9._/-]*) echo "::error::webrtc_ref: only [A-Za-z0-9._/-] allowed"; exit 1 ;; esac
           case "$IN_FORK_URL" in https://github.com/*.git) ;; *) echo "::error::webrtc_fork_url: must be an https://github.com/*.git URL"; exit 1 ;; esac
           case "$IN_SUFFIX" in ''|*[!A-Za-z0-9._-]*) echo "::error::release_suffix: only [A-Za-z0-9._-] allowed"; exit 1 ;; esac
+          case "$IN_WPO" in true|false) ;; *) echo "::error::whole_program_opt: must be true or false"; exit 1 ;; esac
 
       - name: Compute tag names
         id: tags
@@ -153,6 +159,14 @@ jobs:
           # which also ran its ensure_bootstrap; fail closed if it did not.
           test -f "$RUNNER_TEMP/webrtc/depot_tools/python3_bin_reldir.txt"
           GN_ARGS="use_clang_modules=false use_siso=false rtc_use_h264=true rtc_use_h265=true rtc_include_tests=false is_component_build=false rtc_enable_objc_symbol_export=true use_rtti=true rtc_build_examples=false treat_warnings_as_errors=false symbol_level=1 rtc_qaudion_transport_strict=${GN_STRICT}"
+          # Whole-program optimisation (input whole_program_opt, default on): ThinLTO plus an
+          # optimising link. use_thin_lto alone links with --lto-O0 (no inlining after the
+          # import); thin_lto_link_opt_level is the arg added by build patch P22 (m150/series).
+          # build_ios_libs.py passes these args to both slices (device and simulator); the
+          # simulator slice is not shipped, but one more thin-LTO link of the framework
+          # fits easily in the 360 minute job (the whole build took about 58 minutes),
+          # and the two slices keep the same flags.
+          [ "$IN_WPO" != "true" ] || GN_ARGS="$GN_ARGS use_thin_lto=true thin_lto_link_opt_level=2"
           echo "GN_ARGS=$GN_ARGS" >> "$GITHUB_ENV"
           vpython3 tools_webrtc/ios/build_ios_libs.py \
             --build_config release \
@@ -190,7 +204,8 @@ jobs:
         working-directory: ${{ runner.temp }}/webrtc/src
         run: |
           set +e
-          ARGS=$(find out_ios_libs -name args.gn | head -1)
+          ARGS=$(find out_ios_libs -path '*device_arm64_libs/args.gn' | head -1)
+          [ -n "$ARGS" ] || ARGS=$(find out_ios_libs -name args.gn | head -1)
           [ -n "$ARGS" ] || { echo "no args.gn found"; exit 0; }
           OUT=$(dirname "$ARGS")
           GN=$(ls buildtools/*/gn 2>/dev/null | head -1)
@@ -208,6 +223,15 @@ jobs:
             done
             echo "- boringssl_asm aarch64 sources: $("$GN" desc "$OUT" //third_party/boringssl:boringssl_asm sources 2>/dev/null | grep -c -E 'aarch64|armv8')"
             echo "- ldflags lto: $("$GN" desc "$OUT" //sdk/framework:native_api ldflags 2>/dev/null | grep -c -- '-flto')"
+            echo "### whole-program optimisation (whole_program_opt=$IN_WPO) - iOS device arm64"
+            echo '```'
+            for a in use_thin_lto thin_lto_link_opt_level is_official_build chrome_pgo_phase is_cfi use_lld symbol_level optimize_for_size enable_dsyms enable_stripping; do "$GN" args "$OUT" --list=$a --short 2>/dev/null | head -1; done
+            echo "thinlto-cache entries (non-zero = the LTO backend ran at the link): $(find "$OUT" -maxdepth 2 -type d -name thinlto-cache -exec sh -c 'ls "$1" | wc -l' _ {} \; | tr '\n' ' ')"
+            echo "link rule: $(grep -m1 -A8 '^rule solink$' "$OUT/toolchain.ninja" 2>/dev/null | grep -m1 'command =' | cut -c1-500)"
+            for f in $(grep -rlE --include='*.ninja' '^build [^:]*: (solink|link|solink_module)( |$)' "$OUT/obj" 2>/dev/null | head -3); do
+              echo "- link of ${f#$OUT/} (LTO and optimisation flags of the generated ninja file): $(grep -m1 '^ldflags = ' "$f" | tr ' ' '\n' | grep -E -- '^(-flto|-Wl,--lto-O|-Wl,-mllvm,-import-instr-limit|-Wl,-mllvm,-inlinehint-threshold|-Wl,--thinlto-jobs|-fwhole-program-vtables)' | sort -u | tr '\n' ' ')"
+            done
+            echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Package (ditto, preserve symlinks)
