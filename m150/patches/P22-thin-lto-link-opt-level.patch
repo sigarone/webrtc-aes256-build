@@ -1,0 +1,69 @@
+GN arg thin_lto_link_opt_level: optimisation level of the ThinLTO link step.
+
+With use_thin_lto=true the build gives every target the config
+//build/config/compiler:thinlto_optimize_default (config/BUILDCONFIG.gn:377,
+default_compiler_configs). That config hard-codes lld's --lto-O0
+(config/compiler/BUILD.gn thinlto_optimize_default, "lto_opt_level = 0"; the
+comment above it says "no optimization is performed in the link step"). Only a
+target that swaps it for thinlto_optimize_max gets --lto-O2, and only when
+thin_lto_enable_optimizations is true (that arg gates nothing else, and its
+default needs is_official_build). The engine never uses thinlto_optimize_max (no
+match in any of its 180 .gn/.gni files at the pinned commit), so neither
+use_thin_lto=true nor is_official_build=true gives the shared library an
+optimising link: there is no GN arg for it.
+
+What --lto-O0 does at the pinned compiler (llvm-project 20b6ec66):
+- lld/ELF/Driver.cpp:1520 and lld/MachO/Driver.cpp:1775 read --lto-O (default 2);
+- llvm/lib/LTO/LTOBackend.cpp:346-370 maps it to the pipeline level and calls
+  buildThinLTODefaultPipeline;
+- llvm/lib/Passes/PassBuilderPipelines.cpp:1902-1918: at level O0 that pipeline
+  only lowers type tests, drops available_externally and dead globals and
+  returns, so the functions imported across modules are never inlined or
+  optimised after the import;
+- lld/Common/Args.cpp getCGOptLevel clamps the code generator to 2..3, so the
+  code generator is not downgraded by --lto-O0.
+
+This patch adds the arg and uses it for the default config:
+  thin_lto_link_opt_level = 0   (declared next to thin_lto_enable_cache)
+  lto_opt_level = thin_lto_link_opt_level   (in thinlto_optimize_default)
+The default 0 keeps every existing build byte-identical in its flags. With 2 the
+link of every LTO target runs the full post-import pipeline (the same level
+Chromium uses for its main binaries through thinlto_optimize_max), with the
+import limit and other LTO flags of the same config unchanged. Only targets that
+actually link (shared libraries, executables) are affected; static libraries
+only carry the compile-time -flto=thin. Valid values 0..3 (asserted).
+
+Verified with `git apply --check` on webrtc-sdk/build at
+d2fe8a958bfecec159f7a478ba487e41dd635a13 (DEPS 'src/build'), alone and after P10.
+Applies in the 'build' repo, like P10.
+
+diff --git a/config/compiler/BUILD.gn b/config/compiler/BUILD.gn
+index e9668ca..6d183e4 100644
+--- a/config/compiler/BUILD.gn
++++ b/config/compiler/BUILD.gn
+@@ -131,6 +131,14 @@ declare_args() {
+   # The cache can lead to non-determinism: https://crbug.com/1486045
+   thin_lto_enable_cache = true
+ 
++  # Optimisation level of the ThinLTO link step (lld --lto-O<n>) for every
++  # target that carries the default config thinlto_optimize_default, which is
++  # every target unless it swaps that config for thinlto_optimize_max. The
++  # default 0 keeps the upstream behaviour (symbols are imported across
++  # modules, but the post-import pipeline does no inlining or other
++  # optimisation). 2 runs the full per-module pipeline after the import. 0..3.
++  thin_lto_link_opt_level = 0
++
+   # Initialize all local variables with a pattern. This flag will fill
+   # uninitialized floating-point types (and 32-bit pointers) with 0xFF and the
+   # rest with 0xAA. This makes behavior of uninitialized memory bugs consistent,
+@@ -1260,7 +1268,9 @@ config("disallow_unstable_features") {
+ # building with ThinLTO, no optimization is performed in the link step.
+ config("thinlto_optimize_default") {
+   if (!is_debug && use_thin_lto && is_a_target_toolchain) {
+-    lto_opt_level = 0
++    assert(thin_lto_link_opt_level >= 0 && thin_lto_link_opt_level <= 3,
++           "thin_lto_link_opt_level must be 0..3")
++    lto_opt_level = thin_lto_link_opt_level
+ 
+     if (is_win) {
+       ldflags = [ "/opt:lldlto=" + lto_opt_level ]
