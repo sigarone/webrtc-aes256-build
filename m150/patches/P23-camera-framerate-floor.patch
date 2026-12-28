@@ -1,0 +1,124 @@
+Camera capture: optional floor for the auto-exposure frame-rate range.
+
+The helper that picks the camera's auto-exposure frame-rate range for a
+requested rate, CameraEnumerationAndroid.getClosestSupportedFramerateRange (the
+one helper both Camera1Session and Camera2Session call), penalises a high lower
+bound. For a request of 30 frames per second on a camera that lists
+[15,15] [15,24] [24,24] [15,30] [30,30] it picks [15,30], and the camera is then
+free to lengthen its exposure in dim light and deliver anything from 15 to 30
+frames per second. A steady 16.7 or 25 frames per second is exactly a 60 ms or
+a 40 ms exposure.
+
+New process-wide setting, off by default:
+
+  CameraEnumerationAndroid.setCaptureFramerateFloor(int framesPerSecond)
+  CameraEnumerationAndroid.getCaptureFramerateFloor()
+
+The value is in frames per second (not multiplied by 1000); 0, the default,
+means off, and a negative value is stored as 0. The field is volatile, so the
+camera thread reads what the application set.
+
+With the floor at 0 the selection is the stock rule: the original function body
+is kept unchanged as getStockClosestSupportedFramerateRange (private) and the
+public method returns its result without any further step. With a floor of N and
+a request of R frames per second (R > 0):
+
+  1. stock = the stock choice.
+  2. U = the upper bound of the range with the upper bound closest to R * 1000
+     (the stock penalty of the upper bound grows with that distance; the first
+     in list order on a tie, as Collections.min picks).
+  3. Among the ranges whose upper bound is U and whose lower bound is at least
+     min(N, R) * 1000, return the one with the lowest lower bound (the first in
+     list order on a tie).
+  4. If there is none, return stock.
+
+One WARNING line of the engine's Java logging is written when the result differs
+from the stock choice (floor, chosen range, stock range, request).
+
+Ranges are in the units of FramerateRange (frames per second multiplied by 1000):
+Camera1Enumerator.convertFramerates keeps the platform's values, and
+Camera2Enumerator.convertFramerates multiplies by the unit factor the session
+already applies. Both sessions take their range from this helper, so both follow
+the floor; nothing else changes (formats, sizes, the capture request template,
+the exposure mode, every default).
+
+Written against webrtc-sdk/webrtc @ a6e44487fb2a1bf9d6e741fe25cb21d21d478215
+(the pinned m150 revision); no other patch of the series touches this file.
+Verified with `git apply --check` on that file at that commit.
+
+diff --git a/sdk/android/api/org/webrtc/CameraEnumerationAndroid.java b/sdk/android/api/org/webrtc/CameraEnumerationAndroid.java
+index 0c3188f..da0bae3 100644
+--- a/sdk/android/api/org/webrtc/CameraEnumerationAndroid.java
++++ b/sdk/android/api/org/webrtc/CameraEnumerationAndroid.java
+@@ -152,9 +152,70 @@ public class CameraEnumerationAndroid {
+     }
+   }
+ 
++  // Floor for the lower bound of the auto-exposure frame-rate range, in frames per second (not
++  // multiplied by 1000). 0 means off: the range is then chosen by the stock rule below, unchanged.
++  // Set by the application, read on the camera thread.
++  private static volatile int captureFramerateFloor = 0;
++
++  // Sets the capture frame-rate floor, in frames per second; 0 (or less) switches it off.
++  public static void setCaptureFramerateFloor(int framesPerSecond) {
++    captureFramerateFloor = Math.max(0, framesPerSecond);
++  }
++
++  // Returns the capture frame-rate floor, in frames per second; 0 means off.
++  public static int getCaptureFramerateFloor() {
++    return captureFramerateFloor;
++  }
++
++  // Chooses the auto-exposure fps range for `requestedFps` (frames per second). The ranges are in
++  // the units of FramerateRange (multiplied by 1000). With the floor off this is the stock choice.
++  // With a floor of N frames per second: among the ranges whose upper bound is the one the stock
++  // rule rates best on the upper bound alone, take the ones whose lower bound is at least
++  // min(N, requestedFps) and return the one with the lowest lower bound; if there is none, return
++  // the stock choice. This keeps the camera from lengthening the exposure and dropping below the
++  // requested rate in low light.
++  public static CaptureFormat.FramerateRange getClosestSupportedFramerateRange(
++      List<CaptureFormat.FramerateRange> supportedFramerates, final int requestedFps) {
++    final CaptureFormat.FramerateRange stockBest =
++        getStockClosestSupportedFramerateRange(supportedFramerates, requestedFps);
++    final int floorFps = captureFramerateFloor;
++    if (floorFps <= 0 || requestedFps <= 0) {
++      return stockBest;
++    }
++    // The stock penalty of the upper bound grows with its distance from the request, so the best
++    // upper bound is the closest one (the first in list order on a tie, as Collections.min does).
++    final int requestedMax = requestedFps * 1000;
++    int bestUpper = 0;
++    int bestUpperDistance = Integer.MAX_VALUE;
++    for (CaptureFormat.FramerateRange range : supportedFramerates) {
++      final int distance = Math.abs(requestedMax - range.max);
++      if (distance < bestUpperDistance) {
++        bestUpperDistance = distance;
++        bestUpper = range.max;
++      }
++    }
++    final int minLowerBound = Math.min(floorFps, requestedFps) * 1000;
++    CaptureFormat.FramerateRange chosen = null;
++    for (CaptureFormat.FramerateRange range : supportedFramerates) {
++      if (range.max == bestUpper && range.min >= minLowerBound
++          && (chosen == null || range.min < chosen.min)) {
++        chosen = range;
++      }
++    }
++    if (chosen == null) {
++      return stockBest;
++    }
++    if (!chosen.equals(stockBest)) {
++      Logging.w(TAG,
++          "Capture frame-rate floor " + floorFps + " fps: using fps range " + chosen
++              + " instead of " + stockBest + " for a request of " + requestedFps + " fps");
++    }
++    return chosen;
++  }
++
+   // Prefer a fps range with an upper bound close to `framerate`. Also prefer a fps range with a low
+   // lower bound, to allow the framerate to fluctuate based on lightning conditions.
+-  public static CaptureFormat.FramerateRange getClosestSupportedFramerateRange(
++  private static CaptureFormat.FramerateRange getStockClosestSupportedFramerateRange(
+       List<CaptureFormat.FramerateRange> supportedFramerates, final int requestedFps) {
+     return Collections.min(
+         supportedFramerates, new ClosestComparator<CaptureFormat.FramerateRange>() {

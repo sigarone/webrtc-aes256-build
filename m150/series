@@ -76,6 +76,11 @@ third_party P4a-opus-dnn-osce-build.patch
 # and pc/video_rtp_receiver.cc; no other patch of the series touches them).
 . P21-video-receive-keeps-sink.patch
 #
+# P23: optional floor for the camera auto-exposure frame-rate range (Java only, off by default):
+# CameraEnumerationAndroid.setCaptureFramerateFloor. Touches only
+# sdk/android/api/org/webrtc/CameraEnumerationAndroid.java; no other patch of the series does.
+. P23-camera-framerate-floor.patch
+#
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
 # header of each file gives the upstream commit, its subject and any adaptation.

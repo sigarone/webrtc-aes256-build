@@ -20,7 +20,7 @@ remain the rollback path.
 
 ```
 m150/series                 <- SOURCE-PATCH author's apply order (does not exist yet)
-m150/patches/P1..P22-*.patch <- SOURCE-PATCH author's patches (P12 = frame anti-replay window, P13 = Opus band ceiling, P14 = privacy-sensitive call capture, P15 = clearable DTLS PQC requirement, P16 = no key length log, P17 = pre-sealed encoded audio relay and receive tap, P18 = strict frame protection flag, default off, P19 = Opus loss-protection policy sw3, runtime switch, default on, P20 = call audio targets built with -O3, P21 = a signalled video receive stream keeps its sink across a receive stream rebuild, P22 = GN arg thin_lto_link_opt_level in the build repo, the optimising ThinLTO link used by the whole_program_opt recipe input)
+m150/patches/P1..P23-*.patch <- SOURCE-PATCH author's patches (P12 = frame anti-replay window, P13 = Opus band ceiling, P14 = privacy-sensitive call capture, P15 = clearable DTLS PQC requirement, P16 = no key length log, P17 = pre-sealed encoded audio relay and receive tap, P18 = strict frame protection flag, default off, P19 = Opus loss-protection policy sw3, runtime switch, default on, P20 = call audio targets built with -O3, P21 = a signalled video receive stream keeps its sink across a receive stream rebuild, P22 = GN arg thin_lto_link_opt_level in the build repo, the optimising ThinLTO link used by the whole_program_opt recipe input, P23 = optional floor for the camera auto-exposure frame-rate range, Java only, default off: CameraEnumerationAndroid.setCaptureFramerateFloor)
 m150/apply-series.sh        <- reads series and applies it
 m150/fetch-opus-dnn-weights.sh
 m150/gates.sh                <- G1-G9, see webrtc-plan.md §2.5
