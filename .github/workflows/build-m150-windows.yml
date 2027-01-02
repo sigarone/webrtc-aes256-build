@@ -2,12 +2,14 @@ name: build-webrtc-windows-m150-hardened
 
 # Builds libwebrtc M150 for Windows x64 (target_os=win, target_cpu=x64,
 # Chromium's clang-cl, static library) with the same Q-Audion patch series
-# as Android/iOS (m150/series, P1-P12 + P4a + P10), gates it (m150/gates.sh
-# windows, G1-G9 re-expressed for a COFF static library), runs the T1-T11
-# unit tests on Windows in the strict configuration, proves with an
-# OUT-OF-TREE consumer (link smoke) that the published files are enough to
-# compile, link and run against the library, then publishes ONE release with
-# sha256 + build-provenance attestation.
+# as Android/iOS (the whole of m150/series: deep PLC and OSCE, deep redundancy
+# and its receive path, the stand-alone Opus codec), gates it (m150/gates.sh
+# windows, G1-G9 re-expressed for a COFF static library, plus G14 for the
+# redundancy networks, the stand-alone codec and the engine redundancy API),
+# runs the unit-test filters of m150/ci/run-tests.sh on Windows in the strict
+# configuration, proves with two OUT-OF-TREE consumers (link smokes) that the
+# published files are enough to compile, link and run against the library,
+# then publishes ONE release with sha256 + build-provenance attestation.
 #
 # Release files: webrtc.lib, libcxx.lib (the libc++ runtime objects webrtc.lib
 # does not carry), webrtc-headers.zip (public headers + Chromium's libc++
@@ -23,9 +25,10 @@ name: build-webrtc-windows-m150-hardened
 #   test     (contents: read)  <- precheck   rtc_unittests + modules_unittests +
 #                                            peerconnection_unittests (strict),
 #                                            runs in PARALLEL with build
-#   link-smoke (contents: read) <- [precheck, build]   consumer compiled and
-#                                            linked from the release files only,
-#                                            two PeerConnections over loopback
+#   link-smoke (contents: read) <- [precheck, build]   consumers compiled and
+#                                            linked from the release files only:
+#                                            two PeerConnections over loopback,
+#                                            and the stand-alone Opus codec
 #   publish  (contents: write, id-token: write, attestations: write)
 #                              <- [precheck, build, test, link-smoke]   ONLY on
 #                                            a manual dispatch with publish=true
@@ -179,7 +182,11 @@ jobs:
           echo "GN_ARGS=$GN_ARGS" >> "$GITHUB_ENV"
           cat out/win-x64/args.gn
           cmd //c "gn.bat gen out/win-x64"
-          cmd //c "autoninja.bat -C out/win-x64 webrtc api/crypto:frame_crypto_transformer"
+          # The stand-alone codec (modules/audio_coding:opus_standalone) is not a
+          # dependency of the `webrtc` target (on the phones the SDK targets pull it in),
+          # so it is built here next to it and merged into webrtc.lib in the staging
+          # step; a build that fails to compile it fails this step.
+          cmd //c "autoninja.bat -C out/win-x64 webrtc api/crypto:frame_crypto_transformer modules/audio_coding:opus_standalone"
           ls -l out/win-x64/obj/webrtc.lib
 
       - name: Build the libc++ runtime objects (webrtc.lib does not carry them)
@@ -196,9 +203,17 @@ jobs:
         run: |
           set -euo pipefail
           py=python; command -v python3 >/dev/null 2>&1 && py=python3
-          "$py" ctrl/m150/ci/package-windows.py "$WORKDIR/src" "$WORKDIR/src/out/win-x64" stage out --libcxx obj/api/crypto/frame_crypto_transformer/frame_crypto_transformer.obj
+          # The object of the stand-alone codec: exactly one, found by name (GN's object
+          # path depends on where the source sits relative to the target). Without it the
+          # header would ship without a body; G14 checks the symbols as well.
+          std_obj=$(cd "$WORKDIR/src/out/win-x64" && find obj -path '*audio_coding*' -name 'opus_standalone.obj' | LC_ALL=C sort)
+          if [ "$(printf '%s\n' "$std_obj" | grep -c .)" -ne 1 ]; then
+            echo "::error::expected exactly one opus_standalone.obj under obj/*audio_coding*, found: ${std_obj:-none}"
+            exit 1
+          fi
+          "$py" ctrl/m150/ci/package-windows.py "$WORKDIR/src" "$WORKDIR/src/out/win-x64" stage out --libcxx obj/api/crypto/frame_crypto_transformer/frame_crypto_transformer.obj "$std_obj"
 
-      - name: Gate G1-G9 (windows)
+      - name: Gate G1-G14 (windows)
         run: |
           set -euo pipefail
           # llvm-nm comes from the Chromium clang fetched into the checkout
@@ -293,7 +308,7 @@ jobs:
           cmd //c "gn.bat gen out/test-strict"
           cmd //c "autoninja.bat -C out/test-strict rtc_unittests modules_unittests peerconnection_unittests"
 
-      - name: Run T1-T11 (strict)
+      - name: Run the unit-test filters (strict; T24 is the redundancy send and receive tests)
         working-directory: C:/w/src
         run: |
           set -euo pipefail
@@ -351,6 +366,13 @@ jobs:
 
       - name: Compile, link and run the out-of-tree consumer
         run: python ctrl/m150/ci/link-smoke.py out C:/clang C:/smoke ctrl/m150/smoke/consumer.cc
+
+      # The stand-alone Opus codec and the engine's redundancy settings, from the shipped
+      # header and library only: build facts (libopus 1.6.1, redundancy compiled, the
+      # kernel picked at run time - avx2 when the CPU reports it), a 60 ms round trip,
+      # loss recovery from the redundancy, hostile arguments. A failure stops the release.
+      - name: Compile, link and run the stand-alone codec consumer
+        run: python ctrl/m150/ci/link-smoke.py out C:/clang C:/smoke-opus ctrl/m150/smoke/standalone_consumer.cc
 
   publish:
     needs: [precheck, build, test, link-smoke]
@@ -435,6 +457,6 @@ jobs:
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "M150 Windows x64 static library (webrtc.lib, clang-cl, strict transport) + libcxx.lib (libc++ runtime objects) + public headers incl. libc++ + build-flags.json, source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@22244de5 (v1.6.1). Gates G1-G9, tests T1-T11 and the out-of-tree consumer link smoke passed on Windows. See BUILDINFO.json, PINS.txt, build-flags.json and the build-provenance attestation." \
+            --notes "M150 Windows x64 static library (webrtc.lib, clang-cl, strict transport) + libcxx.lib (libc++ runtime objects) + public headers incl. libc++ + build-flags.json, source webrtc-sdk/webrtc@a6e44487fb2a, BoringSSL@f91f1447, Opus@22244de5 (v1.6.1). Gates G1-G14, the unit-test filters and the two out-of-tree consumer link smokes passed on Windows. See BUILDINFO.json, PINS.txt, build-flags.json and the build-provenance attestation." \
             out/* \
             || echo "::warning::GITHUB_TOKEN could not create release $TAG (HTTP 403 seen 2026-09-29). The artifact is attested and sha256-verified; the maintainer publishes it from this run with a personal token."
