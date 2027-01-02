@@ -2,7 +2,7 @@
 #include "sdk/android/src/jni/jni_helpers.h"
 #include "standalone_opus.cc"
 using namespace webrtc::jni;
-#define PR(T, v) jni_zero::JavaParamRef<T>{v}
+#define PR(T, v) webrtc::JavaParamRef<T>{v}
 
 // Test seam for the handle. On arm64 Android 11+ the top byte of a heap pointer is a tag (0xB4), so a
 // valid handle is a NEGATIVE jlong; the host's pointers are positive and would hide a "handle <= 0
