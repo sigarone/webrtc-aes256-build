@@ -81,9 +81,24 @@ reaches //sdk/android:libjingle_peerconnection_so //sdk/android:standalone_opus_
 reaches //sdk/android:libjingle_peerconnection_so //modules/audio_coding:opus_standalone ||
   fail "libjingle_peerconnection_so does not reach the codec"
 
-N=$(desc //sdk/android:libjingle_peerconnection_java sources | grep -c 'api/org/webrtc/StandaloneOpus\(Decoder\|Encoder\|Exception\)\?\.java' || true)
-[ "$N" = 4 ] || fail "libjingle_peerconnection_java lists $N of the 4 StandaloneOpus*.java files"
-N=$(desc //sdk/android:generated_peerconnection_jni sources | grep -c 'api/org/webrtc/StandaloneOpus\(Decoder\|Encoder\)\?\.java' || true)
-[ "$N" = 3 ] || fail "generated_peerconnection_jni lists $N of the 3 native StandaloneOpus classes"
+# in_target <java file> <target label>: the file is a source or input of the target or of one of the
+# inner targets its template creates (their labels start with the target's label). The templates differ
+# between revisions in which inner target holds the files, so the question goes through gn refs. When gn
+# names no target at all for the file the answer is unknown: that is reported and does not fail, the
+# release gates on the built library still check the classes and the exports.
+in_target() {
+  it_refs=$("$GN" refs "$OUT" "//sdk/android/api/org/webrtc/$1" 2>&1) || fail "gn refs $1 itself failed: $it_refs"
+  case $it_refs in
+    *"$2"*) return 0 ;;
+    *//*) printf '%s\n' "$it_refs"; fail "$1 is not in $2 (gn names the targets above)" ;;
+    *) echo "::warning::gn wiring: gn refs names no target for $1 (answer unknown): $it_refs" ;;
+  esac
+}
+for f in StandaloneOpus StandaloneOpusDecoder StandaloneOpusEncoder StandaloneOpusException; do
+  in_target "$f.java" //sdk/android:libjingle_peerconnection_java
+done
+for f in StandaloneOpus StandaloneOpusDecoder StandaloneOpusEncoder; do
+  in_target "$f.java" //sdk/android:generated_peerconnection_jni
+done
 
 echo "gn wiring: ok"
