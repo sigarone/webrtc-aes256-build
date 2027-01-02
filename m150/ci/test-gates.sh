@@ -112,17 +112,36 @@ printf '#define SSL_GROUP_X25519_MLKEM1024 0x0203\n' > "$SSLH"
 # that floor with `truncate` (near-instant, zero-fill) so the self-test
 # exercises the real gate logic, not the size check, without the multi-second
 # cost `head -c N /dev/zero` has on some sandboxes.
-pad_file() { truncate -s 5200000 "$1"; }
+# 15 MB also puts the Android fixture inside the 1-6 MB growth window of G7 (baseline 13.6 MB).
+pad_file() { truncate -s 15000000 "$1"; }
+
+# G5 needs llvm-nm (or nm) to run; where the sandbox has only binutils' nm, offer it under that name
+# so that the gates after G5 (G6-G13) are exercised too. Without any nm, gates.sh fails closed at G5
+# and expect_happy accepts exactly that outcome.
+if ! command -v llvm-nm >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
+  mkdir -p "$T/bin"
+  printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v nm)" > "$T/bin/llvm-nm"
+  chmod +x "$T/bin/llvm-nm"
+  PATH="$T/bin:$PATH"
+  export PATH
+fi
 
 # Every literal every gate looks for, in one blob - the "everything passes"
 # fixture for a PLAIN build.
 make_so_plain() {
-  { printf 'Failed to derive HkdfSha256 key from secret.\000'
+  { # G12: 16 SDOT words (0x0E809400, little-endian), first so that they are 4-byte aligned
+    i=0; while [ $i -lt 16 ]; do printf '\000\224\200\016'; i=$((i + 1)); done
+    printf 'Failed to derive HkdfSha256 key from secret.\000'
     printf 'Q-AUDION dtls\000Q-AUDION opus-dec\000Q-AUDION opus-enc\000Q-AUDION opus-enc lib=\000Q-AUDION opus-plp\000Q-AUDION frame-replay drop dup=\000Q-AUDION presealed-relay drop\000Q-AUDION strict-frames drop\000'
     printf 'transport=strict\000'
     printf 'setQaudionOpusEncoderComplexity\000Java_org_webrtc_PeerConnectionFactory_setQaudionOpusEncoderComplexity\000Java_org_webrtc_PeerConnectionFactory_nativeSetQaudionRequireDtlsPqcValue\000setQaudionRequireDtlsPqc:\000'
     printf 'plcmodel_arrays\000fargan_arrays\000plc_dense_in_weights_float\000'
     printf 'libopus 1.6.1\000lace_af1_kernel_bias\000nolace_af1_kernel_bias\000'
+    printf 'Java_org_webrtc_PeerConnectionFactory_nativeSetQaudionOpusLossPolicySw3\000setQaudionOpusLossPolicySw3:\000'
+    printf 'Java_org_webrtc_StandaloneOpusEncoder_native%s\000' Create Encode SetCtl GetCtl Reset Destroy
+    printf 'Java_org_webrtc_StandaloneOpusDecoder_native%s\000' Create Decode Offer Recoverable DecodeRecovered ClearRedundancy SetCtl GetCtl Reset Destroy
+    printf 'Java_org_webrtc_StandaloneOpus_native%s\000' Version BuildInfo Flags
+    printf 'RTCStandaloneOpusEncoder\000RTCStandaloneOpusDecoder\000encode:frameSize:out:maxBytes:\000offerRedundancy:length:\000decodeRecovered:frameSize:pcm:\000'
   } > "$1"
   pad_file "$1"
 }
@@ -132,7 +151,12 @@ make_aar() { # $1=out.aar $2=so_maker $3=abi_dir
   printf '<manifest/>' > "$d/AndroidManifest.xml"
   # classes.jar: a real (tiny) zip with the expected class path present
   mkdir -p "$d/classes_src/org/webrtc"
-  : > "$d/classes_src/org/webrtc/PeerConnectionFactory.class"
+  classfile() { printf '\312\376\272\276\000\000\000\075%s' "$2" > "$1"; }  # CAFEBABE, minor 0, major 61
+  classfile "$d/classes_src/org/webrtc/PeerConnectionFactory.class" 'setQaudionOpusEncoderComplexity nativeSetQaudionRequireDtlsPqcValue nativeSetQaudionOpusLossPolicySw3'
+  classfile "$d/classes_src/org/webrtc/StandaloneOpus.class" 'nativeBuildInfo'
+  classfile "$d/classes_src/org/webrtc/StandaloneOpusEncoder.class" 'nativeEncode'
+  classfile "$d/classes_src/org/webrtc/StandaloneOpusDecoder.class" 'nativeDecodeRecovered'
+  : > "$d/classes_src/org/webrtc/StandaloneOpusException.class"
   ZIPDIR "$d/classes_src" "$d/classes.jar" org
   ZIPDIR "$d" "$1" AndroidManifest.xml classes.jar jni
 }
@@ -141,7 +165,8 @@ make_xcframework() { # $1=out_dir $2=so_maker
   d="$1"; rm -rf "$d"; mkdir -p "$d/ios-arm64/WebRTC.framework" "$d/ios-arm64-simulator/WebRTC.framework" "$d/Headers"
   "$2" "$d/ios-arm64/WebRTC.framework/WebRTC"
   "$2" "$d/ios-arm64-simulator/WebRTC.framework/WebRTC"
-  printf 'setQaudionOpusEncoderComplexity\nsetQaudionRequireDtlsPqc:(BOOL)required' > "$d/Headers/RTCPeerConnectionFactory.h"
+  printf 'setQaudionOpusEncoderComplexity\nsetQaudionRequireDtlsPqc:(BOOL)required\nsetQaudionOpusLossPolicySw3:(BOOL)enabled' > "$d/Headers/RTCPeerConnectionFactory.h"
+  printf 'RTCStandaloneOpus\nRTCStandaloneOpusEncoder\nRTCStandaloneOpusDecoder\n- (int)encode:(const int16_t *)pcm\n- (int)offerRedundancy:(const uint8_t *)data length:(int)length;\n- (int)decodeRecovered:(int)d;\n- (int)concealPcm:(int16_t *)pcm;\n- (instancetype)initWithSampleRate:(int)r;\n' > "$d/Headers/RTCStandaloneOpus.h"
   cat > "$d/Info.plist" <<'EOF'
 <?xml version="1.0"?>
 <plist><dict>
@@ -192,13 +217,23 @@ expect "G2 catches the relaxed-cipher marker in a plain build" 1 sh "$GATES" and
 
 echo "=== negative: G11 fails on the old libopus string / missing OSCE weights ==="
 make_so_oldopus() { make_so_plain "$1"; { printf 'libopus unknown '; } >> "$1"; sed -i 's/libopus 1.6.1/libopus 1.5.2/' "$1" 2>/dev/null || true; }
-make_so_noosce() { { printf 'Failed to derive HkdfSha256 key from secret. '; printf 'Q-AUDION dtls Q-AUDION opus-dec Q-AUDION opus-enc Q-AUDION frame-replay drop dup= Q-AUDION presealed-relay drop Q-AUDION strict-frames drop transport=strict '; printf 'setQaudionOpusEncoderComplexity Java_org_webrtc_PeerConnectionFactory_setQaudionOpusEncoderComplexity Java_org_webrtc_PeerConnectionFactory_nativeSetQaudionRequireDtlsPqcValue setQaudionRequireDtlsPqc: '; printf 'plcmodel_arrays fargan_arrays plc_dense_in_weights_float libopus 1.6.1 '; } > "$1"; pad_file "$1"; }
+make_so_noosce() { { printf 'Failed to derive HkdfSha256 key from secret. '; printf 'Q-AUDION dtls Q-AUDION opus-dec Q-AUDION opus-enc Q-AUDION opus-enc lib= Q-AUDION opus-plp Q-AUDION frame-replay drop dup= Q-AUDION presealed-relay drop Q-AUDION strict-frames drop transport=strict '; printf 'setQaudionOpusEncoderComplexity Java_org_webrtc_PeerConnectionFactory_setQaudionOpusEncoderComplexity Java_org_webrtc_PeerConnectionFactory_nativeSetQaudionRequireDtlsPqcValue setQaudionRequireDtlsPqc: '; printf 'plcmodel_arrays fargan_arrays plc_dense_in_weights_float libopus 1.6.1 '; } > "$1"; pad_file "$1"; }
 AARG11="$T/g11old.aar"
 make_aar "$AARG11" make_so_oldopus arm64-v8a
 expect_gate "G11 catches a build that carries libopus unknown" G11 sh "$GATES" android plain "$AARG11" "$DNN" "$SSLH"
 AARG11B="$T/g11noosce.aar"
 make_aar "$AARG11B" make_so_noosce arm64-v8a
 expect_gate "G11 catches a build without the OSCE weights" G11 sh "$GATES" android plain "$AARG11B" "$DNN" "$SSLH"
+
+echo "=== negative: G13 fails when the stand-alone codec is missing ==="
+make_so_nostandalone() { make_so_plain "$1"; sed -i 's/Java_org_webrtc_StandaloneOpusDecoder_nativeOffer/Java_org_webrtc_StandaloneOpusDecoder_nativeXXXXX/' "$1"; }
+AARG13="$T/g13bad.aar"
+make_aar "$AARG13" make_so_nostandalone arm64-v8a
+expect_gate "G13 catches a missing decoder JNI export" G13 sh "$GATES" android plain "$AARG13" "$DNN" "$SSLH"
+XC13="$T/g13.xcframework"
+make_xcframework "$XC13" make_so_plain
+rm -f "$XC13/Headers/RTCStandaloneOpus.h"
+expect_gate "G13 catches a missing public header of the stand-alone codec" G13 sh "$GATES" ios plain "$XC13" "$DNN" "$SSLH"
 
 echo "=== negative: G6 fails on an extra ABI ==="
 d="$T/aarbuild-g6"; rm -rf "$d"; mkdir -p "$d/jni/arm64-v8a" "$d/jni/armeabi-v7a"

@@ -96,6 +96,12 @@ third_party P24-opus-dred-build.patch
 # Builds on P25.
 . P26-opus-dred-receive.patch
 #
+# P27: stand-alone Opus encoder and decoder for the embedding application (Java/JNI, Objective-C, and a
+# host-testable core): raw libopus on state of its own, with the deep-redundancy interface, so the
+# application does not need a second libopus. No call path is touched. Builds on P24-P26 (same libopus
+# build) and adds one BUILD.gn target plus entries in the android and ObjC sdk BUILD.gn files.
+. P27-opus-standalone-codec.patch
+#
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
 # header of each file gives the upstream commit, its subject and any adaptation.

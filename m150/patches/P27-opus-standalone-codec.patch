@@ -1,0 +1,2237 @@
+Opus: stand-alone encoder and decoder for the embedding application, on state of its own.
+
+An application that runs its own audio path next to the calls (frames it
+encodes itself and sends over its own channel) can use the engine's libopus
+instead of shipping a second copy: the same library with the same bit-budget
+fixes (60 ms SILK, P4c), CPU kernels (P24 dot-product/NEON) and neural networks
+(deep packet loss concealment, deep redundancy), one copy per process.
+
+The codec calls raw opus_* functions on state it owns. It does not use the
+WebRtcOpus_* wrappers and reads no process-wide setting of the call codec
+(complexity, loss policy, redundancy duration, playback rate), so what the
+application sets on its codec cannot reach the calls, and
+what the calls use cannot reach its codec. There are no static buffers: every
+object is independent, the per-frame calls allocate nothing.
+
+Core (modules/audio_coding/codecs/opus/opus_standalone.{h,cc}, new target
+//modules/audio_coding:opus_standalone, built for speed like the call wrapper):
+  - create with rate, channels, application; an encoder, a decoder, or both;
+    refused combinations and a missing feature are errors, never a
+    pass-through (OPUS_BAD_ARG, OPUS_UNIMPLEMENTED);
+  - encoder: integer controls of one encoder's own coding only (bitrate, VBR
+    and its constraint, complexity, in-band FEC, expected loss, DTX, bandwidth,
+    maximum bandwidth, signal, LSB depth, forced channels, expert frame
+    duration, prediction and phase inversion, redundancy duration);
+    everything else is OPUS_UNIMPLEMENTED and never reaches libopus; encode,
+    reset;
+  - decoder: decode, decode with the FEC flag (the frame before the packet),
+    conceal (no packet), reset, controls (complexity, gain, last packet
+    duration, bandwidth, sample rate);
+  - deep redundancy for the decoder: "offer packet N" (parse, returns how far
+    back it reaches in samples, at most one second), "which frames can it
+    recover" (whole frames of a size, at most 16 whatever the frame size),
+    "decode the frame k frames before N" (the neural pass runs on the first
+    call after an offer, once per offered packet). Bounds as in P26: distance
+    and size are checked against the reach, hostile or truncated input returns a
+    code. The jitter handling stays with the caller;
+  - build information: library version, deep concealment and deep redundancy
+    compiled in, CPU kernel chosen at run time;
+  - limits: a packet (decoder input, offer input, encoder output buffer) is at
+    most 61440 bytes, the one number everywhere: what libopus can be handed (48
+    coded frames of 1275 bytes plus framing). A packet is not one frame, and the
+    encoder produces packets with several coded frames at high bit rates, so a
+    single-frame limit would refuse the codec's own output.
+
+Android: org.webrtc.StandaloneOpus (constants, version, build queries, loading
+helper), StandaloneOpusEncoder, StandaloneOpusDecoder (AutoCloseable, heap
+arrays copied through scratch buffers allocated at creation),
+StandaloneOpusException; JNI in sdk/android/src/jni/pc/standalone_opus.cc.
+Calls return a libopus code (>= 0 success, < 0 error); only the factory
+methods and the four build queries throw. A per-instance lock makes close()
+from another thread safe; there is no finalizer, close() frees the native
+state. The native handle is the address of the native object and 0 is the only
+invalid handle (an address can be a negative long on arm64 Android 11 and
+later, where the top byte of a heap pointer is a tag); a creation failure comes
+back through an out array. Build wiring: the JNI file is its own target,
+//sdk/android:standalone_opus_jni, which allows the poison of the codec target
+(audio_codecs) and is pulled into the shipped library by
+libjingle_peerconnection_jni like builtin_audio_codecs_jni; peerconnection_jni
+does not depend on the codec.
+iOS: RTCStandaloneOpus (queries: libraryVersion, buildInfo, ...),
+RTCStandaloneOpusEncoder, RTCStandaloneOpusDecoder in RTCStandaloneOpus.h
+(public header of the framework), NSError from the initialisers, int codes
+from the calls; the same constants as the Android classes.
+
+One thread at a time per object. The encoder and the decoder are separate
+objects, so they can live on different threads. Nothing here changes a call:
+no existing file of the engine's audio path is touched; only BUILD.gn lists
+gain entries.
+
+Applies in the webrtc source directory, after P26.
+
+diff --git a/modules/audio_coding/BUILD.gn b/modules/audio_coding/BUILD.gn
+index 6341ccc..6886b14 100644
+--- a/modules/audio_coding/BUILD.gn
++++ b/modules/audio_coding/BUILD.gn
+@@ -373,6 +373,31 @@ rtc_library("webrtc_opus_wrapper") {
+   }
+ }
+ 
++# Stand-alone Opus codec (P27): raw libopus on state of its own, for code that runs its
++# own audio path next to the calls. It does not use opus_interface.* and so none of the
++# process-wide call tuning. Built for speed like the call wrapper.
++rtc_library("opus_standalone") {
++  visibility += [ "*" ]
++  if (!is_debug) {
++    suppressed_configs += [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_speed" ]
++  }
++  poisonous = [ "audio_codecs" ]
++  sources = [
++    "codecs/opus/opus_standalone.cc",
++    "codecs/opus/opus_standalone.h",
++  ]
++
++  defines = audio_coding_defines
++
++  if (rtc_build_opus) {
++    deps = [ rtc_opus_dir ]
++    public_configs = [ "//third_party/opus:opus_config" ]
++  } else if (build_with_mozilla) {
++    include_dirs = [ getenv("DIST") + "/include/opus" ]
++  }
++}
++
+ if (rtc_enable_protobuf) {
+   proto_library("ana_debug_dump_proto") {
+     visibility += webrtc_default_visibility
+diff --git a/modules/audio_coding/codecs/opus/opus_standalone.cc b/modules/audio_coding/codecs/opus/opus_standalone.cc
+new file mode 100644
+index 0000000..8852553
+--- /dev/null
++++ b/modules/audio_coding/codecs/opus/opus_standalone.cc
+@@ -0,0 +1,375 @@
++/*
++ *  Copyright (c) 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++#include "modules/audio_coding/codecs/opus/opus_standalone.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++
++#include "third_party/opus/src/include/opus.h"
++
++// libopus' run-time CPU selection, not in a public header. Only where the
++// build has run-time dispatch (same condition as opus_interface.cc).
++#if defined(QAUDION_OPUS_DEEP_PLC) && \
++    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
++     defined(_M_X64))
++#define OPUS_STANDALONE_HAS_ARCH_QUERY 1
++extern "C" int opus_select_arch(void);
++#endif
++
++namespace webrtc {
++namespace {
++
++bool SupportedRate(int rate) {
++  return rate == 8000 || rate == 12000 || rate == 16000 || rate == 24000 ||
++         rate == 48000;
++}
++
++bool EncoderRequestAllowed(int request, bool set) {
++  switch (request) {
++    case OPUS_SET_APPLICATION_REQUEST:
++    case OPUS_SET_BITRATE_REQUEST:
++    case OPUS_SET_MAX_BANDWIDTH_REQUEST:
++    case OPUS_SET_VBR_REQUEST:
++    case OPUS_SET_BANDWIDTH_REQUEST:
++    case OPUS_SET_COMPLEXITY_REQUEST:
++    case OPUS_SET_INBAND_FEC_REQUEST:
++    case OPUS_SET_PACKET_LOSS_PERC_REQUEST:
++    case OPUS_SET_DTX_REQUEST:
++    case OPUS_SET_VBR_CONSTRAINT_REQUEST:
++    case OPUS_SET_FORCE_CHANNELS_REQUEST:
++    case OPUS_SET_SIGNAL_REQUEST:
++    case OPUS_SET_LSB_DEPTH_REQUEST:
++    case OPUS_SET_EXPERT_FRAME_DURATION_REQUEST:
++    case OPUS_SET_PREDICTION_DISABLED_REQUEST:
++    case OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST:
++    case OPUS_SET_DRED_DURATION_REQUEST:
++      return set;
++    case OPUS_GET_APPLICATION_REQUEST:
++    case OPUS_GET_BITRATE_REQUEST:
++    case OPUS_GET_MAX_BANDWIDTH_REQUEST:
++    case OPUS_GET_VBR_REQUEST:
++    case OPUS_GET_BANDWIDTH_REQUEST:
++    case OPUS_GET_COMPLEXITY_REQUEST:
++    case OPUS_GET_INBAND_FEC_REQUEST:
++    case OPUS_GET_PACKET_LOSS_PERC_REQUEST:
++    case OPUS_GET_DTX_REQUEST:
++    case OPUS_GET_VBR_CONSTRAINT_REQUEST:
++    case OPUS_GET_FORCE_CHANNELS_REQUEST:
++    case OPUS_GET_SIGNAL_REQUEST:
++    case OPUS_GET_LSB_DEPTH_REQUEST:
++    case OPUS_GET_EXPERT_FRAME_DURATION_REQUEST:
++    case OPUS_GET_PREDICTION_DISABLED_REQUEST:
++    case OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST:
++    case OPUS_GET_DRED_DURATION_REQUEST:
++      return !set;
++    default:
++      return false;
++  }
++}
++
++bool DecoderRequestAllowed(int request, bool set) {
++  switch (request) {
++    case OPUS_SET_COMPLEXITY_REQUEST:
++    case OPUS_SET_GAIN_REQUEST:
++    case OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST:
++      return set;
++    case OPUS_GET_COMPLEXITY_REQUEST:
++    case OPUS_GET_GAIN_REQUEST:
++    case OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST:
++    case OPUS_GET_BANDWIDTH_REQUEST:
++    case OPUS_GET_SAMPLE_RATE_REQUEST:
++    case OPUS_GET_LAST_PACKET_DURATION_REQUEST:
++    case OPUS_GET_PITCH_REQUEST:
++      return !set;
++    default:
++      return false;
++  }
++}
++
++}  // namespace
++
++std::string OpusStandaloneInfo::Line() const {
++  return "lib=" + library + " deep_plc=" + (deep_plc ? "1" : "0") +
++         " redundancy=" + (redundancy ? "1" : "0") +
++         " arch=" + std::to_string(arch) + " kernel=" + kernel;
++}
++
++OpusStandaloneInfo OpusStandaloneBuildInfo() {
++  OpusStandaloneInfo info;
++  info.library = opus_get_version_string();
++#if defined(QAUDION_OPUS_DEEP_PLC)
++  info.deep_plc = true;
++#else
++  info.deep_plc = false;
++#endif
++  info.redundancy = opus_dred_get_size() > 0;
++#if defined(OPUS_STANDALONE_HAS_ARCH_QUERY)
++  static const int arch = opus_select_arch();
++  info.arch = arch;
++#else
++  info.arch = -1;
++#endif
++#if defined(__aarch64__) || defined(_M_ARM64)
++  static const char* const kNames[] = {"c", "edsp", "media", "neon", "dotprod"};
++#elif defined(__x86_64__) || defined(_M_X64)
++  static const char* const kNames[] = {"c", "sse", "sse2", "sse4.1", "avx2"};
++#else
++  static const char* const kNames[] = {"unknown"};
++#endif
++  info.kernel = (info.arch >= 0 &&
++                 info.arch < static_cast<int>(sizeof(kNames) / sizeof(kNames[0])))
++                    ? kNames[info.arch]
++                    : "unknown";
++  return info;
++}
++
++struct OpusStandalone::Encoder {
++  OpusEncoder* state = nullptr;
++  ~Encoder() {
++    if (state) {
++      opus_encoder_destroy(state);
++    }
++  }
++};
++
++struct OpusStandalone::Decoder {
++  OpusDecoder* state = nullptr;
++  // Redundancy: the parser, the parsed packet (reused for every offer), and
++  // what the last offer reaches.
++  OpusDREDDecoder* dred_decoder = nullptr;
++  OpusDRED* dred = nullptr;
++  int reach_samples = 0;     // 0 = nothing offered / nothing in it
++  bool processed = false;    // the neural pass ran for this offer
++  bool process_failed = false;
++  ~Decoder() {
++    if (dred) {
++      opus_dred_free(dred);
++    }
++    if (dred_decoder) {
++      opus_dred_decoder_destroy(dred_decoder);
++    }
++    if (state) {
++      opus_decoder_destroy(state);
++    }
++  }
++};
++
++OpusStandalone::~OpusStandalone() = default;
++
++std::unique_ptr<OpusStandalone> OpusStandalone::Create(int sample_rate_hz,
++                                                       int channels,
++                                                       int application,
++                                                       bool with_encoder,
++                                                       bool with_decoder,
++                                                       int options,
++                                                       int* error) {
++  int local_error = OPUS_OK;
++  int& err = error ? *error : local_error;
++  err = OPUS_OK;
++  if (!SupportedRate(sample_rate_hz) || (channels != 1 && channels != 2) ||
++      (!with_encoder && !with_decoder)) {
++    err = OPUS_BAD_ARG;
++    return nullptr;
++  }
++  const bool dred_built = opus_dred_get_size() > 0;
++  if ((options & kOpusStandaloneRequireRedundancy) && !dred_built) {
++    err = OPUS_UNIMPLEMENTED;
++    return nullptr;
++  }
++  std::unique_ptr<OpusStandalone> self(new OpusStandalone());
++  self->rate_ = sample_rate_hz;
++  self->channels_ = channels;
++  if (with_encoder) {
++    if (application != OPUS_APPLICATION_VOIP &&
++        application != OPUS_APPLICATION_AUDIO &&
++        application != OPUS_APPLICATION_RESTRICTED_LOWDELAY) {
++      err = OPUS_BAD_ARG;
++      return nullptr;
++    }
++    auto enc = std::make_unique<Encoder>();
++    enc->state =
++        opus_encoder_create(sample_rate_hz, channels, application, &err);
++    if (!enc->state || err != OPUS_OK) {
++      if (err == OPUS_OK) err = OPUS_ALLOC_FAIL;
++      return nullptr;
++    }
++    self->enc_ = std::move(enc);
++  }
++  if (with_decoder) {
++    auto dec = std::make_unique<Decoder>();
++    dec->state = opus_decoder_create(sample_rate_hz, channels, &err);
++    if (!dec->state || err != OPUS_OK) {
++      if (err == OPUS_OK) err = OPUS_ALLOC_FAIL;
++      return nullptr;
++    }
++    if (dred_built) {
++      dec->dred_decoder = opus_dred_decoder_create(&err);
++      if (!dec->dred_decoder || err != OPUS_OK) {
++        if (err == OPUS_OK) err = OPUS_ALLOC_FAIL;
++        return nullptr;
++      }
++      dec->dred = opus_dred_alloc(&err);
++      if (!dec->dred || err != OPUS_OK) {
++        if (err == OPUS_OK) err = OPUS_ALLOC_FAIL;
++        return nullptr;
++      }
++    }
++    self->dec_ = std::move(dec);
++  }
++  err = OPUS_OK;
++  return self;
++}
++
++// ---------------------------------------------------------------- encoder
++
++int OpusStandalone::EncoderSet(int request, int32_t value) {
++  if (!enc_) return OPUS_INVALID_STATE;
++  if (!EncoderRequestAllowed(request, /*set=*/true)) return OPUS_UNIMPLEMENTED;
++  return opus_encoder_ctl(enc_->state, request, static_cast<opus_int32>(value));
++}
++
++int OpusStandalone::EncoderGet(int request, int32_t* value) {
++  if (!enc_) return OPUS_INVALID_STATE;
++  if (!value) return OPUS_BAD_ARG;
++  if (!EncoderRequestAllowed(request, /*set=*/false)) return OPUS_UNIMPLEMENTED;
++  opus_int32 v = 0;
++  const int r = opus_encoder_ctl(enc_->state, request, &v);
++  if (r == OPUS_OK) *value = v;
++  return r;
++}
++
++int OpusStandalone::Encode(const int16_t* pcm,
++                           int frame_size,
++                           uint8_t* out,
++                           int max_bytes) {
++  if (!enc_) return OPUS_INVALID_STATE;
++  if (!pcm || !out || frame_size <= 0 || max_bytes <= 0 ||
++      max_bytes > kOpusStandaloneMaxEncodeBytes ||
++      frame_size > rate_ / 1000 * kOpusStandaloneMaxFrameMs) {
++    return OPUS_BAD_ARG;
++  }
++  return opus_encode(enc_->state, pcm, frame_size, out, max_bytes);
++}
++
++int OpusStandalone::EncoderReset() {
++  if (!enc_) return OPUS_INVALID_STATE;
++  return opus_encoder_ctl(enc_->state, OPUS_RESET_STATE);
++}
++
++// ---------------------------------------------------------------- decoder
++
++int OpusStandalone::DecoderSet(int request, int32_t value) {
++  if (!dec_) return OPUS_INVALID_STATE;
++  if (!DecoderRequestAllowed(request, /*set=*/true)) return OPUS_UNIMPLEMENTED;
++  return opus_decoder_ctl(dec_->state, request, static_cast<opus_int32>(value));
++}
++
++int OpusStandalone::DecoderGet(int request, int32_t* value) {
++  if (!dec_) return OPUS_INVALID_STATE;
++  if (!value) return OPUS_BAD_ARG;
++  if (!DecoderRequestAllowed(request, /*set=*/false)) return OPUS_UNIMPLEMENTED;
++  opus_int32 v = 0;
++  const int r = opus_decoder_ctl(dec_->state, request, &v);
++  if (r == OPUS_OK) *value = v;
++  return r;
++}
++
++int OpusStandalone::Decode(const uint8_t* data,
++                           int size,
++                           int16_t* pcm,
++                           int frame_size,
++                           bool fec) {
++  if (!dec_) return OPUS_INVALID_STATE;
++  if (!pcm || frame_size <= 0 || size < 0 ||
++      size > kOpusStandaloneMaxPacketBytes ||
++      frame_size > rate_ / 1000 * kOpusStandaloneMaxFrameMs) {
++    return OPUS_BAD_ARG;
++  }
++  if (!data || size == 0) {
++    if (fec) return OPUS_BAD_ARG;  // nothing to recover from
++    return opus_decode(dec_->state, nullptr, 0, pcm, frame_size, 0);
++  }
++  return opus_decode(dec_->state, data, size, pcm, frame_size, fec ? 1 : 0);
++}
++
++int OpusStandalone::DecoderReset() {
++  if (!dec_) return OPUS_INVALID_STATE;
++  ClearRedundancy();
++  return opus_decoder_ctl(dec_->state, OPUS_RESET_STATE);
++}
++
++// ------------------------------------------------------------- redundancy
++
++void OpusStandalone::ClearRedundancy() {
++  if (!dec_) return;
++  dec_->reach_samples = 0;
++  dec_->processed = false;
++  dec_->process_failed = false;
++}
++
++int OpusStandalone::OfferRedundancy(const uint8_t* data, int size) {
++  if (!dec_) return OPUS_INVALID_STATE;
++  ClearRedundancy();
++  if (!dec_->dred_decoder || !dec_->dred) return OPUS_UNIMPLEMENTED;
++  if (!data || size <= 0 || size > kOpusStandaloneMaxPacketBytes) {
++    return OPUS_BAD_ARG;
++  }
++  const int max_samples = rate_ / 1000 * kOpusStandaloneMaxRedundancyMs;
++  int dred_end = 0;
++  const int available = opus_dred_parse(
++      dec_->dred_decoder, dec_->dred, data, static_cast<opus_int32>(size),
++      max_samples, rate_, &dred_end, /*defer_processing=*/1);
++  if (available < 0) return available;
++  dec_->reach_samples = std::min(available, max_samples);
++  return dec_->reach_samples;
++}
++
++int OpusStandalone::RecoverableFrames(int frame_size) const {
++  if (!dec_ || frame_size <= 0 ||
++      frame_size > rate_ / 1000 * kOpusStandaloneMaxFrameMs) {
++    return 0;
++  }
++  return std::min(dec_->reach_samples / frame_size,
++                  kOpusStandaloneMaxRecoveredFrames);
++}
++
++int OpusStandalone::DecodeRecovered(int distance_frames,
++                                    int frame_size,
++                                    int16_t* pcm) {
++  if (!dec_) return OPUS_INVALID_STATE;
++  if (!pcm || frame_size <= 0 ||
++      frame_size > rate_ / 1000 * kOpusStandaloneMaxFrameMs ||
++      distance_frames < 1 ||
++      distance_frames > kOpusStandaloneMaxRecoveredFrames) {
++    return OPUS_BAD_ARG;
++  }
++  const int64_t offset = static_cast<int64_t>(distance_frames) * frame_size;
++  if (dec_->reach_samples <= 0 || offset > dec_->reach_samples) {
++    return OPUS_BAD_ARG;  // not covered by what was offered
++  }
++  if (!dec_->processed) {
++    if (dec_->process_failed) return OPUS_INTERNAL_ERROR;
++    if (opus_dred_process(dec_->dred_decoder, dec_->dred, dec_->dred) !=
++        OPUS_OK) {
++      dec_->process_failed = true;
++      return OPUS_INTERNAL_ERROR;
++    }
++    dec_->processed = true;
++  }
++  return opus_decoder_dred_decode(dec_->state, dec_->dred,
++                                  static_cast<opus_int32>(offset), pcm,
++                                  frame_size);
++}
++
++}  // namespace webrtc
+diff --git a/modules/audio_coding/codecs/opus/opus_standalone.h b/modules/audio_coding/codecs/opus/opus_standalone.h
+new file mode 100644
+index 0000000..24ac4ab
+--- /dev/null
++++ b/modules/audio_coding/codecs/opus/opus_standalone.h
+@@ -0,0 +1,145 @@
++/*
++ *  Copyright (c) 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++#ifndef MODULES_AUDIO_CODING_CODECS_OPUS_OPUS_STANDALONE_H_
++#define MODULES_AUDIO_CODING_CODECS_OPUS_OPUS_STANDALONE_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++
++// A stand-alone Opus encoder and decoder for code that runs its own audio path
++// next to the calls (frames it encodes itself and sends over its own channel).
++// It calls libopus directly, on state of its own: nothing here reads or writes
++// the process-wide settings of the call codec or goes
++// through the WebRtcOpus_* wrappers, so the settings of the two never reach
++// each other. Same library, same build, same kernels as the calls.
++//
++// Threading: one thread at a time per encoder and per decoder. The encoder and
++// the decoder of one object share nothing, so they may be used from two
++// different threads. There are no static buffers; objects are independent.
++
++namespace webrtc {
++
++// Largest packet libopus accepts: 48 coded frames of 2.5 ms, each at most 1275
++// bytes, plus the framing bytes (61296), rounded up. It is the one limit for
++// every packet input and output buffer here. A packet is not one frame: a
++// packet with several coded frames is longer than 1275 bytes, and the encoder
++// produces such packets at high bit rates (60 ms at 300 kbit/s is 2250 bytes).
++constexpr int kOpusStandaloneMaxPacketBytes = 61440;
++// The largest frame: 120 ms.
++constexpr int kOpusStandaloneMaxFrameMs = 120;
++// Largest output buffer Encode() accepts: the same limit.
++constexpr int kOpusStandaloneMaxEncodeBytes = kOpusStandaloneMaxPacketBytes;
++// Redundancy: what one carrier packet may offer (one second), and the most
++// frames a caller can ask for from it, whatever the frame size.
++constexpr int kOpusStandaloneMaxRedundancyMs = 1000;
++constexpr int kOpusStandaloneMaxRecoveredFrames = 16;
++
++// Option bits of OpusStandalone::Create.
++constexpr int kOpusStandaloneRequireRedundancy = 1;  // fail if no DRED built in
++
++// The library this was built with. Fixed strings and numbers only.
++struct OpusStandaloneInfo {
++  std::string library;  // e.g. "libopus 1.6.1"
++  bool deep_plc;        // deep packet loss concealment compiled in
++  bool redundancy;      // deep redundancy compiled in
++  int arch;             // CPU kernel set chosen at run time, -1 if unknown
++  std::string kernel;   // its name ("c", "neon", "dotprod", "avx2", ...)
++  // One line: "lib=... deep_plc=0|1 redundancy=0|1 arch=N kernel=NAME".
++  std::string Line() const;
++};
++OpusStandaloneInfo OpusStandaloneBuildInfo();
++
++class OpusStandalone {
++ public:
++  // An object with an encoder, a decoder, or both. On failure returns null and
++  // puts a negative libopus code into `*error` (OPUS_BAD_ARG for a rate,
++  // channel count, application or combination libopus does not take,
++  // OPUS_UNIMPLEMENTED when `options` asks for a feature this build lacks).
++  static std::unique_ptr<OpusStandalone> Create(int sample_rate_hz,
++                                                int channels,
++                                                int application,
++                                                bool with_encoder,
++                                                bool with_decoder,
++                                                int options,
++                                                int* error);
++  ~OpusStandalone();
++  OpusStandalone(const OpusStandalone&) = delete;
++  OpusStandalone& operator=(const OpusStandalone&) = delete;
++
++  bool has_encoder() const { return enc_ != nullptr; }
++  bool has_decoder() const { return dec_ != nullptr; }
++  int sample_rate_hz() const { return rate_; }
++  int channels() const { return channels_; }
++
++  // --- Encoder. Results are libopus codes: >= 0 success, < 0 error. ---------
++  // Sets / reads an integer control. Only the controls that concern one
++  // encoder's own coding are accepted (bitrate, vbr, vbr constraint,
++  // complexity, in-band fec, expected loss, dtx, bandwidth, max bandwidth,
++  // signal, lsb depth, forced channels, expert frame duration, application,
++  // prediction and phase-inversion switches, redundancy duration); any other
++  // request is OPUS_UNIMPLEMENTED and nothing is passed to libopus.
++  int EncoderSet(int request, int32_t value);
++  int EncoderGet(int request, int32_t* value);
++  // Encodes `frame_size` samples per channel of interleaved 16-bit PCM into
++  // `out` (`max_bytes` long). Returns the packet length in bytes (1 or more;
++  // 1 for a discontinuous-transmission frame).
++  int Encode(const int16_t* pcm, int frame_size, uint8_t* out, int max_bytes);
++  int EncoderReset();
++
++  // --- Decoder. ---------------------------------------------------------------
++  int DecoderSet(int request, int32_t value);  // complexity, gain, ...
++  int DecoderGet(int request, int32_t* value);
++  // Decodes one packet into `pcm` (room for `frame_size` samples per
++  // channel) and returns the samples per channel decoded.
++  //   data != null, size > 0: the packet, `fec` false.
++  //   data != null, size > 0, `fec` true: recovers the frame BEFORE this
++  //     packet from the in-band forward error correction it carries;
++  //     `frame_size` is the length of that earlier frame.
++  //   data == null or size == 0: the frame is lost, conceal it
++  //     (`frame_size` = its length; deep concealment when the decoder's
++  //     complexity is 5 or more and the build has it).
++  int Decode(const uint8_t* data, int size, int16_t* pcm, int frame_size,
++             bool fec);
++  int DecoderReset();  // also forgets the offered redundancy
++
++  // --- Deep redundancy, decoder side. -----------------------------------------
++  // Offer a packet that arrived. Returns how many samples before the start of
++  // that packet its redundancy reaches (0 if it carries none), or a negative
++  // code. Replaces the previous offer. The neural decoding is not done here.
++  int OfferRedundancy(const uint8_t* data, int size);
++  // How many whole frames of `frame_size` samples the last offer can recover
++  // (at most kOpusStandaloneMaxRecoveredFrames; 0 if none or on bad input).
++  int RecoverableFrames(int frame_size) const;
++  // Decodes the frame that lies `distance_frames` frames before the offered
++  // packet (1 = the frame just before it) into `pcm` (room for `frame_size`
++  // samples per channel) and returns the samples per channel. Valid when
++  // distance_frames * frame_size <= the offer's reach. The neural pass runs on
++  // the first call after an offer (once per offered packet). Decoding changes
++  // the decoder's state as concealment does: decode the missing frames oldest
++  // first (largest distance first), then the offered packet itself.
++  int DecodeRecovered(int distance_frames, int frame_size, int16_t* pcm);
++  void ClearRedundancy();
++
++ private:
++  OpusStandalone() = default;
++  struct Encoder;
++  struct Decoder;
++  int rate_ = 0;
++  int channels_ = 0;
++  std::unique_ptr<Encoder> enc_;
++  std::unique_ptr<Decoder> dec_;
++};
++
++}  // namespace webrtc
++
++#endif  // MODULES_AUDIO_CODING_CODECS_OPUS_OPUS_STANDALONE_H_
+diff --git a/sdk/BUILD.gn b/sdk/BUILD.gn
+index b70781f..e2b05fa 100644
+--- a/sdk/BUILD.gn
++++ b/sdk/BUILD.gn
+@@ -1151,6 +1151,8 @@ if (is_ios || is_mac) {
+         "objc/api/peerconnection/RTCPeerConnectionFactory+Private.h",
+         "objc/api/peerconnection/RTCPeerConnectionFactory.h",
+         "objc/api/peerconnection/RTCPeerConnectionFactory.mm",
++        "objc/api/peerconnection/RTCStandaloneOpus.h",
++        "objc/api/peerconnection/RTCStandaloneOpus.mm",
+         "objc/api/peerconnection/RTCPeerConnectionFactoryBuilder+DefaultComponents.h",
+         "objc/api/peerconnection/RTCPeerConnectionFactoryBuilder+DefaultComponents.mm",
+         "objc/api/peerconnection/RTCPeerConnectionFactoryBuilder.h",
+@@ -1238,6 +1240,7 @@ if (is_ios || is_mac) {
+       public_configs = [ ":common_config_objc" ]
+ 
+       deps = [
++        "../modules/audio_coding:opus_standalone",
+         ":audio_device_api_objc",
+         ":base_native_additions_objc",
+         ":base_objc",
+@@ -1559,6 +1562,7 @@ if (is_ios || is_mac) {
+           "objc/api/peerconnection/RTCPeerConnection.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactory.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactoryOptions.h",
++          "objc/api/peerconnection/RTCStandaloneOpus.h",
+           "objc/api/peerconnection/RTCPresealedAudioRelay.h",
+           "objc/api/peerconnection/RTCRtcpParameters.h",
+           "objc/api/peerconnection/RTCRtpCapabilities.h",
+@@ -1711,6 +1715,7 @@ if (is_ios || is_mac) {
+           "objc/api/peerconnection/RTCPeerConnection.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactory.h",
+           "objc/api/peerconnection/RTCPeerConnectionFactoryOptions.h",
++          "objc/api/peerconnection/RTCStandaloneOpus.h",
+           "objc/api/peerconnection/RTCPresealedAudioRelay.h",
+           "objc/api/peerconnection/RTCRtcpParameters.h",
+           "objc/api/peerconnection/RTCRtpCapabilities.h",
+diff --git a/sdk/android/BUILD.gn b/sdk/android/BUILD.gn
+index 02bfd9c..6008aa6 100644
+--- a/sdk/android/BUILD.gn
++++ b/sdk/android/BUILD.gn
+@@ -121,6 +121,7 @@ if (is_android) {
+       ":environment_jni",
+       ":java_audio_device_module_jni",
+       ":peerconnection_jni",
++      ":standalone_opus_jni",
+       ":video_jni",
+       "../../api:create_peerconnection_factory",
+     ]
+@@ -355,6 +356,10 @@ if (is_android) {
+       "api/org/webrtc/SdpObserver.java",
+       "api/org/webrtc/SessionDescription.java",
+       "api/org/webrtc/StatsObserver.java",
++      "api/org/webrtc/StandaloneOpus.java",
++      "api/org/webrtc/StandaloneOpusDecoder.java",
++      "api/org/webrtc/StandaloneOpusEncoder.java",
++      "api/org/webrtc/StandaloneOpusException.java",
+       "api/org/webrtc/StatsReport.java",
+       "api/org/webrtc/TurnCustomizer.java",
+       "api/org/webrtc/VideoProcessor.java",
+@@ -696,6 +701,23 @@ if (current_os == "linux" || is_android) {
+     ]
+   }
+ 
++  # P27: the JNI side of the stand-alone Opus codec. The codec target is poisonous
++  # ("audio_codecs") and peerconnection_jni does not allow that poison, so the file
++  # lives in its own target that does, pulled into the shipped library the same way as
++  # builtin_audio_codecs_jni above (through libjingle_peerconnection_jni, which allows it).
++  rtc_library("standalone_opus_jni") {
++    visibility = [ "*" ]
++    allow_poison = [ "audio_codecs" ]
++    sources = [ "src/jni/pc/standalone_opus.cc" ]
++
++    deps = [
++      ":base_jni",
++      ":generated_peerconnection_jni",
++      ":native_api_jni",
++      "../../modules/audio_coding:opus_standalone",
++    ]
++  }
++
+   rtc_library("video_jni") {
+     visibility = [ "*" ]
+     sources = [
+@@ -1653,6 +1675,9 @@ if (current_os == "linux" || is_android) {
+       "api/org/webrtc/SdpObserver.java",
+       "api/org/webrtc/SessionDescription.java",
+       "api/org/webrtc/StatsObserver.java",
++      "api/org/webrtc/StandaloneOpus.java",
++      "api/org/webrtc/StandaloneOpusDecoder.java",
++      "api/org/webrtc/StandaloneOpusEncoder.java",
+       "api/org/webrtc/StatsReport.java",
+       "api/org/webrtc/TurnCustomizer.java",
+       "api/org/webrtc/audio/AudioProcessingComponentOptions.java",
+diff --git a/sdk/android/api/org/webrtc/StandaloneOpus.java b/sdk/android/api/org/webrtc/StandaloneOpus.java
+new file mode 100644
+index 0000000..c580d1f
+--- /dev/null
++++ b/sdk/android/api/org/webrtc/StandaloneOpus.java
+@@ -0,0 +1,182 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++package org.webrtc;
++
++/**
++ * Opus encoder and decoder objects that run next to the calls, on the same libopus build as the
++ * calls (same bit-budget fixes, same CPU kernels, same neural networks), but on state of their
++ * own. See {@link StandaloneOpusEncoder} and {@link StandaloneOpusDecoder}.
++ *
++ * <p>This class holds the constants, the build queries and the loading helper.
++ *
++ * <p>Errors: the per-frame calls and the setters return a libopus code, {@code >= 0} on success
++ * and {@code < 0} on failure (see {@code ERROR_*}); they do not throw and do not allocate. Only
++ * the factory methods and the build queries ({@link #version()}, {@link #buildInfo()},
++ * {@link #isDeepPlcCompiled()}, {@link #isRedundancyCompiled()}) throw,
++ * {@link StandaloneOpusException}: the factories so that an object that could not be built is
++ * never used by mistake and audio is never passed through silently, the queries when the native
++ * library is not loaded (ERROR_INVALID_STATE).
++ */
++public final class StandaloneOpus {
++  private StandaloneOpus() {}
++
++  // libopus error codes (negative return values).
++  public static final int ERROR_BAD_ARG = -1;
++  public static final int ERROR_BUFFER_TOO_SMALL = -2;
++  public static final int ERROR_INTERNAL = -3;
++  public static final int ERROR_INVALID_PACKET = -4;
++  public static final int ERROR_UNIMPLEMENTED = -5;
++  public static final int ERROR_INVALID_STATE = -6;
++  public static final int ERROR_ALLOC_FAIL = -7;
++
++  // Applications.
++  public static final int APPLICATION_VOIP = 2048;
++  public static final int APPLICATION_AUDIO = 2049;
++  public static final int APPLICATION_RESTRICTED_LOWDELAY = 2051;
++
++  // Option bits of the factory methods.
++  /** Fail creation when deep redundancy is not compiled into this build. */
++  public static final int OPTION_REQUIRE_REDUNDANCY = 1;
++
++  // Request numbers of setCtl/getCtl (libopus values).
++  public static final int CTL_SET_APPLICATION = 4000;
++  public static final int CTL_SET_BITRATE = 4002;
++  public static final int CTL_SET_MAX_BANDWIDTH = 4004;
++  public static final int CTL_SET_VBR = 4006;
++  public static final int CTL_SET_BANDWIDTH = 4008;
++  public static final int CTL_SET_COMPLEXITY = 4010;
++  public static final int CTL_SET_INBAND_FEC = 4012;
++  public static final int CTL_SET_PACKET_LOSS_PERC = 4014;
++  public static final int CTL_SET_DTX = 4016;
++  public static final int CTL_SET_VBR_CONSTRAINT = 4020;
++  public static final int CTL_SET_FORCE_CHANNELS = 4022;
++  public static final int CTL_SET_SIGNAL = 4024;
++  public static final int CTL_SET_LSB_DEPTH = 4036;
++  public static final int CTL_SET_EXPERT_FRAME_DURATION = 4040;
++  public static final int CTL_SET_PREDICTION_DISABLED = 4042;
++  public static final int CTL_SET_PHASE_INVERSION_DISABLED = 4046;
++  /** In units of 10 ms, 0..100. */
++  public static final int CTL_SET_DRED_DURATION = 4050;
++  public static final int CTL_GET_APPLICATION = 4001;
++  public static final int CTL_GET_BITRATE = 4003;
++  public static final int CTL_GET_MAX_BANDWIDTH = 4005;
++  public static final int CTL_GET_VBR = 4007;
++  public static final int CTL_GET_BANDWIDTH = 4009;
++  public static final int CTL_GET_COMPLEXITY = 4011;
++  public static final int CTL_GET_INBAND_FEC = 4013;
++  public static final int CTL_GET_PACKET_LOSS_PERC = 4015;
++  public static final int CTL_GET_DTX = 4017;
++  public static final int CTL_GET_VBR_CONSTRAINT = 4021;
++  public static final int CTL_GET_FORCE_CHANNELS = 4023;
++  public static final int CTL_GET_SIGNAL = 4025;
++  public static final int CTL_GET_LSB_DEPTH = 4037;
++  public static final int CTL_GET_EXPERT_FRAME_DURATION = 4041;
++  public static final int CTL_GET_PREDICTION_DISABLED = 4043;
++  public static final int CTL_GET_PHASE_INVERSION_DISABLED = 4047;
++  public static final int CTL_GET_DRED_DURATION = 4051;
++  // Decoder only.
++  public static final int CTL_DEC_SET_COMPLEXITY = 4010;
++  public static final int CTL_DEC_GET_COMPLEXITY = 4011;
++  public static final int CTL_DEC_SET_GAIN = 4034;
++  public static final int CTL_DEC_GET_GAIN = 4045;
++  public static final int CTL_DEC_GET_LAST_PACKET_DURATION = 4039;
++  public static final int CTL_DEC_GET_BANDWIDTH = 4009;
++  public static final int CTL_DEC_GET_SAMPLE_RATE = 4029;
++  public static final int CTL_DEC_SET_PHASE_INVERSION_DISABLED = 4046;
++  public static final int CTL_DEC_GET_PHASE_INVERSION_DISABLED = 4047;
++  public static final int CTL_DEC_GET_PITCH = 4033;
++
++  // Values.
++  public static final int AUTO = -1000;
++  public static final int BITRATE_MAX = -1;
++  public static final int SIGNAL_VOICE = 3001;
++  public static final int SIGNAL_MUSIC = 3002;
++  public static final int BANDWIDTH_NARROWBAND = 1101;
++  public static final int BANDWIDTH_MEDIUMBAND = 1102;
++  public static final int BANDWIDTH_WIDEBAND = 1103;
++  public static final int BANDWIDTH_SUPERWIDEBAND = 1104;
++  public static final int BANDWIDTH_FULLBAND = 1105;
++  public static final int FRAME_DURATION_2_5_MS = 5001;
++  public static final int FRAME_DURATION_5_MS = 5002;
++  public static final int FRAME_DURATION_10_MS = 5003;
++  public static final int FRAME_DURATION_20_MS = 5004;
++  public static final int FRAME_DURATION_40_MS = 5005;
++  public static final int FRAME_DURATION_60_MS = 5006;
++  public static final int FRAME_DURATION_80_MS = 5007;
++  public static final int FRAME_DURATION_100_MS = 5008;
++  public static final int FRAME_DURATION_120_MS = 5009;
++  public static final int FRAME_DURATION_ARG = 5010;
++
++  // Bounds. Input over these is refused with ERROR_BAD_ARG.
++  /**
++   * The largest packet, in and out: 48 coded frames of 1275 bytes plus framing, rounded up. A
++   * packet with several coded frames is longer than 1275 bytes.
++   */
++  public static final int MAX_PACKET_BYTES = 61440;
++  /** The largest output buffer encode() takes: the same limit. */
++  public static final int MAX_ENCODE_BYTES = MAX_PACKET_BYTES;
++  public static final int MAX_FRAME_MS = 120;
++  /** What one offered packet may reach back, and the most frames asked from one offer. */
++  public static final int MAX_REDUNDANCY_MS = 1000;
++  public static final int MAX_RECOVERED_FRAMES = 16;
++
++  /**
++   * Loads the native library, if PeerConnectionFactory.initialize() has not done it yet. Safe to
++   * call more than once and from any thread; does nothing when the library is already loaded.
++   * Uses the same library name as the factory's default.
++   */
++  public static void loadNativeLibrary() {
++    NativeLibrary.initialize(new NativeLibrary.DefaultLoader(), "jingle_peerconnection_so");
++  }
++
++  /** True if the native library is loaded. */
++  public static boolean isNativeLibraryLoaded() {
++    return NativeLibrary.isLoaded();
++  }
++
++  static void requireLibrary() {
++    if (!NativeLibrary.isLoaded()) {
++      throw new StandaloneOpusException(
++          ERROR_INVALID_STATE, "native library not loaded: call loadNativeLibrary() first");
++    }
++  }
++
++  /** The libopus version string, e.g. "libopus 1.6.1". */
++  public static String version() {
++    requireLibrary();
++    return nativeVersion();
++  }
++
++  /**
++   * One line: "lib=... deep_plc=0|1 redundancy=0|1 arch=N kernel=NAME". Fixed strings and numbers
++   * only. Cheap; not for the per-frame path.
++   */
++  public static String buildInfo() {
++    requireLibrary();
++    return nativeBuildInfo();
++  }
++
++  /** True if deep packet loss concealment is compiled in (the decoder's complexity 5 or more). */
++  public static boolean isDeepPlcCompiled() {
++    requireLibrary();
++    return (nativeFlags() & 1) != 0;
++  }
++
++  /** True if deep redundancy (DRED) is compiled in. */
++  public static boolean isRedundancyCompiled() {
++    requireLibrary();
++    return (nativeFlags() & 2) != 0;
++  }
++
++  private static native String nativeVersion();
++  private static native String nativeBuildInfo();
++  private static native int nativeFlags();
++}
+diff --git a/sdk/android/api/org/webrtc/StandaloneOpusDecoder.java b/sdk/android/api/org/webrtc/StandaloneOpusDecoder.java
+new file mode 100644
+index 0000000..f476c9a
+--- /dev/null
++++ b/sdk/android/api/org/webrtc/StandaloneOpusDecoder.java
+@@ -0,0 +1,252 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++package org.webrtc;
++
++/**
++ * An Opus decoder on state of its own, with the deep-redundancy interface. It does not read or
++ * change the settings the calls use, and they do not reach it.
++ *
++ * <p>Threading: use one instance from one thread at a time (typically the playout thread). The
++ * calls are serialised by a per-instance lock, so a close() from another thread is safe.
++ *
++ * <p>Buffers: plain heap arrays, filled by copy, so a decoded frame may be kept by the caller (for
++ * example in a jitter buffer). No allocation happens in the decode calls.
++ *
++ * <p>Results: {@code >= 0} success (samples per channel for the decode calls), {@code < 0} a
++ * libopus code (StandaloneOpus.ERROR_*). Hostile or truncated input returns a code; it never
++ * reads or writes outside the arrays. A packet is at most MAX_PACKET_BYTES (61440: a packet with
++ * several coded frames is longer than 1275 bytes).
++ *
++ * <p>Lifetime: call {@link #close()} when done. There is no finalizer or cleaner: a native
++ * object is only freed by close(), so a decoder that is dropped without it leaks its native
++ * state (by design: a GC-driven free could race with a call in flight on another thread).
++ *
++ * <p>Deep redundancy, in the order a caller uses it when packet N arrives after a gap:
++ *
++ * <pre>
++ *   int reach = decoder.offerRedundancy(packetN, 0, len);   // samples before packet N it reaches
++ *   int frames = decoder.recoverableFrames(frameSize);      // whole frames of that size
++ *   // recover the oldest missing frame first: the largest distance, down to 1
++ *   decoder.decodeRecovered(k, frameSize, pcm, 0);          // k = frames before packet N
++ *   decoder.decode(packetN, ..., false);                    // then the packet itself
++ * </pre>
++ *
++ * Recovering changes the decoder state the way concealment does, so the caller feeds the
++ * recovered frames, the offered packet and later ones in timeline order. Which frames are
++ * missing, and whether a recovered frame is still useful, stays with the caller's jitter buffer.
++ */
++public final class StandaloneOpusDecoder implements AutoCloseable {
++  private final Object lock = new Object();
++  private final int channels;
++  private final int sampleRateHz;
++  private long handle;
++
++  /**
++   * Creates a decoder.
++   *
++   * @param sampleRateHz 8000, 12000, 16000, 24000 or 48000
++   * @param channels 1 or 2
++   * @param options 0, or OPTION_REQUIRE_REDUNDANCY to fail when deep redundancy is not built in
++   * @throws StandaloneOpusException when libopus refuses the combination or the library is not
++   *     loaded; no object exists then
++   */
++  public static StandaloneOpusDecoder create(int sampleRateHz, int channels, int options) {
++    StandaloneOpus.requireLibrary();
++    int[] error = new int[1];
++    long h = nativeCreate(sampleRateHz, channels, options, error);
++    // 0 is the only invalid handle: it is the address of the native object, and a valid one can
++    // be negative (pointer tags on arm64 Android).
++    if (h == 0) {
++      throw new StandaloneOpusException(
++          error[0] < 0 ? error[0] : StandaloneOpus.ERROR_ALLOC_FAIL, "opus decoder not created");
++    }
++    return new StandaloneOpusDecoder(h, sampleRateHz, channels);
++  }
++
++  private StandaloneOpusDecoder(long handle, int sampleRateHz, int channels) {
++    this.handle = handle;
++    this.sampleRateHz = sampleRateHz;
++    this.channels = channels;
++  }
++
++  public int sampleRateHz() {
++    return sampleRateHz;
++  }
++
++  public int channels() {
++    return channels;
++  }
++
++  private boolean pcmFits(short[] pcm, int pcmOffset, int frameSize) {
++    return pcm != null && pcmOffset >= 0 && frameSize > 0
++        && (long) pcmOffset + (long) frameSize * channels <= pcm.length;
++  }
++
++  /**
++   * Decodes one packet.
++   *
++   * @param fec false: decode the packet itself, {@code frameSize} is room for up to the packet's
++   *     length. true: recover the frame BEFORE this packet from the in-band forward error
++   *     correction it carries; {@code frameSize} is the length of that earlier frame.
++   * @return samples per channel written, or a negative code
++   */
++  public int decode(byte[] data, int offset, int length, short[] pcm, int pcmOffset,
++      int frameSize, boolean fec) {
++    if (data == null || offset < 0 || length <= 0 || (long) offset + length > data.length
++        || length > StandaloneOpus.MAX_PACKET_BYTES || !pcmFits(pcm, pcmOffset, frameSize)) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      if (handle == 0) {
++        return StandaloneOpus.ERROR_INVALID_STATE;
++      }
++      return nativeDecode(handle, data, offset, length, pcm, pcmOffset, frameSize, fec);
++    }
++  }
++
++  /**
++   * Conceals a lost frame of {@code frameSize} samples per channel (no packet). Deep concealment
++   * runs when the complexity is 5 or more and the build has it. Returns samples per channel, or a
++   * negative code.
++   */
++  public int conceal(short[] pcm, int pcmOffset, int frameSize) {
++    if (!pcmFits(pcm, pcmOffset, frameSize)) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      if (handle == 0) {
++        return StandaloneOpus.ERROR_INVALID_STATE;
++      }
++      return nativeDecode(handle, null, 0, 0, pcm, pcmOffset, frameSize, false);
++    }
++  }
++
++  /**
++   * Offers a packet that arrived. Returns how many samples before the start of that packet its
++   * redundancy reaches (0 if it carries none), or a negative code (ERROR_UNIMPLEMENTED when deep
++   * redundancy is not built in). Replaces the previous offer. Cheap: the neural decoding is not
++   * done here, only on the first decodeRecovered() after an offer.
++   */
++  public int offerRedundancy(byte[] data, int offset, int length) {
++    if (data == null || offset < 0 || length <= 0 || (long) offset + length > data.length
++        || length > StandaloneOpus.MAX_PACKET_BYTES) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE
++                         : nativeOffer(handle, data, offset, length);
++    }
++  }
++
++  /**
++   * How many whole frames of {@code frameSize} samples per channel the last offer can recover, at
++   * most StandaloneOpus.MAX_RECOVERED_FRAMES. 0 when nothing was offered or it carries none, and
++   * also 0 (not ERROR_INVALID_STATE) after close().
++   */
++  public int recoverableFrames(int frameSize) {
++    synchronized (lock) {
++      return handle == 0 ? 0 : nativeRecoverable(handle, frameSize);
++    }
++  }
++
++  /**
++   * Decodes the frame that lies {@code distanceFrames} frames before the offered packet (1 = the
++   * frame just before it) into {@code pcm}. Valid for {@code 1 <= distanceFrames <=
++   * recoverableFrames(frameSize)}; anything else returns ERROR_BAD_ARG. The first call after an
++   * offer runs the neural pass (the expensive part, once per offered packet). Returns samples per
++   * channel or a negative code: ERROR_BAD_ARG for a distance or size outside what the offer
++   * covers, ERROR_INTERNAL when the neural pass failed for this offer (also returned by the
++   * later calls for the same offer), ERROR_INVALID_STATE after close().
++   */
++  public int decodeRecovered(int distanceFrames, int frameSize, short[] pcm, int pcmOffset) {
++    if (!pcmFits(pcm, pcmOffset, frameSize)) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE
++                         : nativeDecodeRecovered(handle, distanceFrames, frameSize, pcm, pcmOffset);
++    }
++  }
++
++  /** Forgets the offered packet. */
++  public void clearRedundancy() {
++    synchronized (lock) {
++      if (handle != 0) {
++        nativeClearRedundancy(handle);
++      }
++    }
++  }
++
++  /**
++   * Sets an integer control: CTL_DEC_SET_COMPLEXITY, CTL_DEC_SET_GAIN,
++   * CTL_DEC_SET_PHASE_INVERSION_DISABLED. Any other request is ERROR_UNIMPLEMENTED.
++   */
++  public int setCtl(int request, int value) {
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE : nativeSetCtl(handle, request, value);
++    }
++  }
++
++  /**
++   * Reads an integer control into {@code value[0]}: CTL_DEC_GET_COMPLEXITY, CTL_DEC_GET_GAIN,
++   * CTL_DEC_GET_PHASE_INVERSION_DISABLED, CTL_DEC_GET_LAST_PACKET_DURATION,
++   * CTL_DEC_GET_BANDWIDTH, CTL_DEC_GET_SAMPLE_RATE, CTL_DEC_GET_PITCH. Any other request is
++   * ERROR_UNIMPLEMENTED.
++   */
++  public int getCtl(int request, int[] value) {
++    if (value == null || value.length < 1) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE : nativeGetCtl(handle, request, value);
++    }
++  }
++
++  /** 5 or more turns deep concealment on (when built in); lower values use the classic one. */
++  public int setComplexity(int complexity) {
++    return setCtl(StandaloneOpus.CTL_DEC_SET_COMPLEXITY, complexity);
++  }
++
++  /**
++   * Back to the state of a new decoder, and forgets the offered packet. The complexity, the gain
++   * and the other settings made with setCtl() are kept (libopus' reset keeps them).
++   */
++  public int reset() {
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE : nativeReset(handle);
++    }
++  }
++
++  /** Frees the native state. Idempotent. Later calls return ERROR_INVALID_STATE. */
++  @Override
++  public void close() {
++    synchronized (lock) {
++      if (handle != 0) {
++        nativeDestroy(handle);
++        handle = 0;
++      }
++    }
++  }
++
++  private static native long nativeCreate(
++      int sampleRateHz, int channels, int options, int[] error);
++  private static native int nativeDecode(long handle, byte[] data, int offset, int length,
++      short[] pcm, int pcmOffset, int frameSize, boolean fec);
++  private static native int nativeOffer(long handle, byte[] data, int offset, int length);
++  private static native int nativeRecoverable(long handle, int frameSize);
++  private static native int nativeDecodeRecovered(
++      long handle, int distanceFrames, int frameSize, short[] pcm, int pcmOffset);
++  private static native void nativeClearRedundancy(long handle);
++  private static native int nativeSetCtl(long handle, int request, int value);
++  private static native int nativeGetCtl(long handle, int request, int[] value);
++  private static native int nativeReset(long handle);
++  private static native void nativeDestroy(long handle);
++}
+diff --git a/sdk/android/api/org/webrtc/StandaloneOpusEncoder.java b/sdk/android/api/org/webrtc/StandaloneOpusEncoder.java
+new file mode 100644
+index 0000000..9e6ad74
+--- /dev/null
++++ b/sdk/android/api/org/webrtc/StandaloneOpusEncoder.java
+@@ -0,0 +1,200 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++package org.webrtc;
++
++/**
++ * An Opus encoder on state of its own. It does not read or change the settings the calls use
++ * (complexity, loss policy, redundancy), and they do not reach it.
++ *
++ * <p>Threading: use one instance from one thread at a time (typically the capture thread). The
++ * calls are serialised by a per-instance lock, so a close() from another thread is safe, but
++ * nothing here makes two threads encoding in parallel meaningful.
++ *
++ * <p>Buffers: plain heap arrays. Nothing is retained after a call returns, so the caller may
++ * reuse or keep its arrays. No allocation happens in encode().
++ *
++ * <p>Results: {@code >= 0} success, {@code < 0} a libopus code (StandaloneOpus.ERROR_*).
++ *
++ * <p>Lifetime: call {@link #close()} when done. There is no finalizer or cleaner: a native
++ * object is only freed by close(), so an encoder that is dropped without it leaks its native
++ * state (by design: a GC-driven free could race with a call in flight on another thread).
++ */
++public final class StandaloneOpusEncoder implements AutoCloseable {
++  private final Object lock = new Object();
++  private final int channels;
++  private final int sampleRateHz;
++  private long handle;
++
++  /**
++   * Creates an encoder.
++   *
++   * @param sampleRateHz 8000, 12000, 16000, 24000 or 48000
++   * @param channels 1 or 2
++   * @param application StandaloneOpus.APPLICATION_*
++   * @param options 0, or OPTION_REQUIRE_REDUNDANCY to fail when deep redundancy is not built in
++   * @throws StandaloneOpusException when libopus refuses the combination or the library is not
++   *     loaded; no object exists then
++   */
++  public static StandaloneOpusEncoder create(
++      int sampleRateHz, int channels, int application, int options) {
++    StandaloneOpus.requireLibrary();
++    int[] error = new int[1];
++    long h = nativeCreate(sampleRateHz, channels, application, options, error);
++    // 0 is the only invalid handle: it is the address of the native object, and a valid one can
++    // be negative (pointer tags on arm64 Android).
++    if (h == 0) {
++      throw new StandaloneOpusException(
++          error[0] < 0 ? error[0] : StandaloneOpus.ERROR_ALLOC_FAIL, "opus encoder not created");
++    }
++    return new StandaloneOpusEncoder(h, sampleRateHz, channels);
++  }
++
++  private StandaloneOpusEncoder(long handle, int sampleRateHz, int channels) {
++    this.handle = handle;
++    this.sampleRateHz = sampleRateHz;
++    this.channels = channels;
++  }
++
++  public int sampleRateHz() {
++    return sampleRateHz;
++  }
++
++  public int channels() {
++    return channels;
++  }
++
++  /**
++   * Encodes one frame of interleaved 16-bit PCM.
++   *
++   * @param frameSize samples per channel; a legal Opus frame length for the rate (2.5 to 120 ms)
++   * @param pcm at least {@code pcmOffset + frameSize * channels} samples
++   * @param out receives the packet
++   * @param maxBytes 1 to MAX_ENCODE_BYTES and at most {@code out.length - outOffset}; the packet
++   *     never exceeds it (a constant-bit-rate stream produces exactly the size its bitrate gives)
++   * @return the packet length in bytes (1 for a discontinuous-transmission frame), or a negative
++   *     code
++   */
++  public int encode(short[] pcm, int pcmOffset, int frameSize, byte[] out, int outOffset,
++      int maxBytes) {
++    if (pcm == null || out == null || pcmOffset < 0 || outOffset < 0 || frameSize <= 0
++        || maxBytes <= 0 || (long) pcmOffset + (long) frameSize * channels > pcm.length
++        || (long) outOffset + maxBytes > out.length) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      if (handle == 0) {
++        return StandaloneOpus.ERROR_INVALID_STATE;
++      }
++      return nativeEncode(handle, pcm, pcmOffset, frameSize, out, outOffset, maxBytes);
++    }
++  }
++
++  /** Sets an integer control (StandaloneOpus.CTL_SET_*). Only the encoder's own coding controls. */
++  public int setCtl(int request, int value) {
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE : nativeSetCtl(handle, request, value);
++    }
++  }
++
++  /** Reads an integer control (StandaloneOpus.CTL_GET_*) into {@code value[0]}. */
++  public int getCtl(int request, int[] value) {
++    if (value == null || value.length < 1) {
++      return StandaloneOpus.ERROR_BAD_ARG;
++    }
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE : nativeGetCtl(handle, request, value);
++    }
++  }
++
++  public int setBitrate(int bitsPerSecond) {
++    return setCtl(StandaloneOpus.CTL_SET_BITRATE, bitsPerSecond);
++  }
++
++  public int setVbr(boolean enabled) {
++    return setCtl(StandaloneOpus.CTL_SET_VBR, enabled ? 1 : 0);
++  }
++
++  public int setVbrConstraint(boolean enabled) {
++    return setCtl(StandaloneOpus.CTL_SET_VBR_CONSTRAINT, enabled ? 1 : 0);
++  }
++
++  public int setComplexity(int complexity) {
++    return setCtl(StandaloneOpus.CTL_SET_COMPLEXITY, complexity);
++  }
++
++  public int setInbandFec(boolean enabled) {
++    return setCtl(StandaloneOpus.CTL_SET_INBAND_FEC, enabled ? 1 : 0);
++  }
++
++  public int setPacketLossPercent(int percent) {
++    return setCtl(StandaloneOpus.CTL_SET_PACKET_LOSS_PERC, percent);
++  }
++
++  public int setDtx(boolean enabled) {
++    return setCtl(StandaloneOpus.CTL_SET_DTX, enabled ? 1 : 0);
++  }
++
++  public int setBandwidth(int bandwidth) {
++    return setCtl(StandaloneOpus.CTL_SET_BANDWIDTH, bandwidth);
++  }
++
++  public int setMaxBandwidth(int bandwidth) {
++    return setCtl(StandaloneOpus.CTL_SET_MAX_BANDWIDTH, bandwidth);
++  }
++
++  public int setSignal(int signal) {
++    return setCtl(StandaloneOpus.CTL_SET_SIGNAL, signal);
++  }
++
++  public int setLsbDepth(int bits) {
++    return setCtl(StandaloneOpus.CTL_SET_LSB_DEPTH, bits);
++  }
++
++  public int setExpertFrameDuration(int duration) {
++    return setCtl(StandaloneOpus.CTL_SET_EXPERT_FRAME_DURATION, duration);
++  }
++
++  /**
++   * Deep redundancy on this encoder only: how much history each packet carries, in units of
++   * 10 ms, 0..100 (0 = off). Returns a negative code when deep redundancy is not built in. This
++   * is not the call setting: it does not touch PeerConnectionFactory.setOpusDredDuration().
++   */
++  public int setDredDuration(int units10ms) {
++    return setCtl(StandaloneOpus.CTL_SET_DRED_DURATION, units10ms);
++  }
++
++  /** Back to the state of a new encoder; the settings are kept. */
++  public int reset() {
++    synchronized (lock) {
++      return handle == 0 ? StandaloneOpus.ERROR_INVALID_STATE : nativeReset(handle);
++    }
++  }
++
++  /** Frees the native state. Idempotent. Later calls return ERROR_INVALID_STATE. */
++  @Override
++  public void close() {
++    synchronized (lock) {
++      if (handle != 0) {
++        nativeDestroy(handle);
++        handle = 0;
++      }
++    }
++  }
++
++  private static native long nativeCreate(
++      int sampleRateHz, int channels, int application, int options, int[] error);
++  private static native int nativeEncode(long handle, short[] pcm, int pcmOffset, int frameSize,
++      byte[] out, int outOffset, int maxBytes);
++  private static native int nativeSetCtl(long handle, int request, int value);
++  private static native int nativeGetCtl(long handle, int request, int[] value);
++  private static native int nativeReset(long handle);
++  private static native void nativeDestroy(long handle);
++}
+diff --git a/sdk/android/api/org/webrtc/StandaloneOpusException.java b/sdk/android/api/org/webrtc/StandaloneOpusException.java
+new file mode 100644
+index 0000000..d931419
+--- /dev/null
++++ b/sdk/android/api/org/webrtc/StandaloneOpusException.java
+@@ -0,0 +1,26 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++package org.webrtc;
++
++/** Thrown when a stand-alone codec object cannot be built. Carries the libopus code. */
++public class StandaloneOpusException extends RuntimeException {
++  private final int code;
++
++  public StandaloneOpusException(int code, String message) {
++    super(message + " (code " + code + ")");
++    this.code = code;
++  }
++
++  /** The libopus error code, negative. See StandaloneOpus.ERROR_*. */
++  public int code() {
++    return code;
++  }
++}
+diff --git a/sdk/android/src/jni/pc/standalone_opus.cc b/sdk/android/src/jni/pc/standalone_opus.cc
+new file mode 100644
+index 0000000..b1cd979
+--- /dev/null
++++ b/sdk/android/src/jni/pc/standalone_opus.cc
+@@ -0,0 +1,329 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++// JNI side of the stand-alone Opus codec (StandaloneOpus*.java). Each Java
++// object owns one Handle: the codec and the scratch buffers that the copies to
++// and from the Java arrays go through (allocated once, at creation, so the
++// per-frame calls allocate nothing). No shared state between handles.
++//
++// The handle is the address of the Handle, as a Java long. 0 is the ONLY
++// invalid value: on arm64 Android 11 and later the top byte of a heap pointer
++// is a tag, so a valid handle can be a negative long. Creation failures are
++// reported through an out array (error[0] = the libopus code), never through
++// the return value.
++
++#include <jni.h>
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "modules/audio_coding/codecs/opus/opus_standalone.h"
++#include "sdk/android/generated_peerconnection_jni/StandaloneOpusDecoder_jni.h"
++#include "sdk/android/generated_peerconnection_jni/StandaloneOpusEncoder_jni.h"
++#include "sdk/android/generated_peerconnection_jni/StandaloneOpus_jni.h"
++#include "sdk/android/src/jni/jni_helpers.h"
++
++namespace webrtc {
++namespace jni {
++namespace {
++
++constexpr int kBadArg = -1;        // OPUS_BAD_ARG
++constexpr int kInvalidState = -6;  // OPUS_INVALID_STATE
++constexpr int kAllocFail = -7;     // OPUS_ALLOC_FAIL
++
++struct Handle {
++  std::unique_ptr<OpusStandalone> codec;
++  std::vector<int16_t> pcm;    // one maximal frame of samples
++  std::vector<uint8_t> bytes;  // one maximal packet
++};
++
++Handle* AsHandle(jlong h) {
++  return reinterpret_cast<Handle*>(static_cast<intptr_t>(h));
++}
++
++void SetError(JNIEnv* env, jintArray error_out, int code) {
++  if (error_out && env->GetArrayLength(error_out) >= 1) {
++    const jint c = code;
++    env->SetIntArrayRegion(error_out, 0, 1, &c);
++  }
++}
++
++// The handle, or 0 with the libopus code in error_out[0].
++jlong MakeHandle(JNIEnv* env, jintArray error_out, int rate, int channels,
++                 int application, bool enc, bool dec, int options) {
++  int error = 0;
++  std::unique_ptr<OpusStandalone> codec = OpusStandalone::Create(
++      rate, channels, application, enc, dec, options, &error);
++  if (!codec) {
++    SetError(env, error_out, error < 0 ? error : kAllocFail);
++    return 0;
++  }
++  auto* h = new (std::nothrow) Handle();
++  if (!h) {
++    SetError(env, error_out, kAllocFail);
++    return 0;
++  }
++  h->codec = std::move(codec);
++  h->pcm.assign(static_cast<size_t>(rate / 1000) *
++                    kOpusStandaloneMaxFrameMs * channels,
++                0);
++  h->bytes.assign(enc ? kOpusStandaloneMaxEncodeBytes
++                      : kOpusStandaloneMaxPacketBytes,
++                  0);
++  return static_cast<jlong>(reinterpret_cast<intptr_t>(h));
++}
++
++// True if [offset, offset + count) lies inside the array.
++bool InRange(JNIEnv* env, jarray array, jint offset, jlong count) {
++  if (!array || offset < 0 || count < 0) {
++    return false;
++  }
++  return static_cast<jlong>(offset) + count <=
++         static_cast<jlong>(env->GetArrayLength(array));
++}
++
++jint GetCtl(JNIEnv* env, Handle* h, bool encoder, jint request,
++            jintArray value) {
++  if (!InRange(env, value, 0, 1)) {
++    return kBadArg;
++  }
++  int32_t v = 0;
++  const int r = encoder ? h->codec->EncoderGet(request, &v)
++                        : h->codec->DecoderGet(request, &v);
++  if (r >= 0) {
++    const jint out = v;
++    env->SetIntArrayRegion(value, 0, 1, &out);
++  }
++  return r;
++}
++
++}  // namespace
++
++// ----------------------------------------------------------------- common
++
++static jni_zero::ScopedJavaLocalRef<jstring> JNI_StandaloneOpus_Version(
++    JNIEnv* env) {
++  return NativeToJavaString(env, OpusStandaloneBuildInfo().library);
++}
++
++static jni_zero::ScopedJavaLocalRef<jstring> JNI_StandaloneOpus_BuildInfo(
++    JNIEnv* env) {
++  return NativeToJavaString(env, OpusStandaloneBuildInfo().Line());
++}
++
++static jint JNI_StandaloneOpus_Flags(JNIEnv* env) {
++  const OpusStandaloneInfo info = OpusStandaloneBuildInfo();
++  return (info.deep_plc ? 1 : 0) | (info.redundancy ? 2 : 0);
++}
++
++// ---------------------------------------------------------------- encoder
++
++static jlong JNI_StandaloneOpusEncoder_Create(
++    JNIEnv* env,
++    jint sample_rate_hz,
++    jint channels,
++    jint application,
++    jint options,
++    const jni_zero::JavaParamRef<jintArray>& error) {
++  return MakeHandle(env, error.obj(), sample_rate_hz, channels, application,
++                    /*enc=*/true, /*dec=*/false, options);
++}
++
++static jint JNI_StandaloneOpusEncoder_Encode(
++    JNIEnv* env,
++    jlong handle,
++    const jni_zero::JavaParamRef<jshortArray>& pcm,
++    jint pcm_offset,
++    jint frame_size,
++    const jni_zero::JavaParamRef<jbyteArray>& out,
++    jint out_offset,
++    jint max_bytes) {
++  Handle* h = AsHandle(handle);
++  if (!h) return kInvalidState;
++  const int channels = h->codec->channels();
++  const jlong samples = static_cast<jlong>(frame_size) * channels;
++  if (frame_size <= 0 || samples > static_cast<jlong>(h->pcm.size()) ||
++      max_bytes <= 0 || max_bytes > static_cast<jint>(h->bytes.size()) ||
++      !InRange(env, pcm.obj(), pcm_offset, samples) ||
++      !InRange(env, out.obj(), out_offset, max_bytes)) {
++    return kBadArg;
++  }
++  env->GetShortArrayRegion(pcm.obj(), pcm_offset, static_cast<jsize>(samples),
++                           h->pcm.data());
++  const int n = h->codec->Encode(h->pcm.data(), frame_size, h->bytes.data(),
++                                 max_bytes);
++  if (n > 0 && n <= max_bytes) {
++    env->SetByteArrayRegion(
++        out.obj(), out_offset, n,
++        reinterpret_cast<const jbyte*>(h->bytes.data()));
++  }
++  return n;
++}
++
++static jint JNI_StandaloneOpusEncoder_SetCtl(JNIEnv* env,
++                                             jlong handle,
++                                             jint request,
++                                             jint value) {
++  Handle* h = AsHandle(handle);
++  return h ? h->codec->EncoderSet(request, value) : kInvalidState;
++}
++
++static jint JNI_StandaloneOpusEncoder_GetCtl(
++    JNIEnv* env,
++    jlong handle,
++    jint request,
++    const jni_zero::JavaParamRef<jintArray>& value) {
++  Handle* h = AsHandle(handle);
++  return h ? GetCtl(env, h, true, request, value.obj()) : kInvalidState;
++}
++
++static jint JNI_StandaloneOpusEncoder_Reset(JNIEnv* env, jlong handle) {
++  Handle* h = AsHandle(handle);
++  return h ? h->codec->EncoderReset() : kInvalidState;
++}
++
++static void JNI_StandaloneOpusEncoder_Destroy(JNIEnv* env, jlong handle) {
++  delete AsHandle(handle);
++}
++
++// ---------------------------------------------------------------- decoder
++
++static jlong JNI_StandaloneOpusDecoder_Create(
++    JNIEnv* env,
++    jint sample_rate_hz,
++    jint channels,
++    jint options,
++    const jni_zero::JavaParamRef<jintArray>& error) {
++  return MakeHandle(env, error.obj(), sample_rate_hz, channels,
++                    /*application=*/0, /*enc=*/false, /*dec=*/true, options);
++}
++
++static jint JNI_StandaloneOpusDecoder_Decode(
++    JNIEnv* env,
++    jlong handle,
++    const jni_zero::JavaParamRef<jbyteArray>& data,
++    jint offset,
++    jint length,
++    const jni_zero::JavaParamRef<jshortArray>& pcm,
++    jint pcm_offset,
++    jint frame_size,
++    jboolean fec) {
++  Handle* h = AsHandle(handle);
++  if (!h) return kInvalidState;
++  const jlong samples = static_cast<jlong>(frame_size) * h->codec->channels();
++  if (frame_size <= 0 || samples > static_cast<jlong>(h->pcm.size()) ||
++      !InRange(env, pcm.obj(), pcm_offset, samples)) {
++    return kBadArg;
++  }
++  const uint8_t* packet = nullptr;
++  if (data.obj() != nullptr) {
++    if (length <= 0 || length > static_cast<jint>(h->bytes.size()) ||
++        !InRange(env, data.obj(), offset, length)) {
++      return kBadArg;
++    }
++    env->GetByteArrayRegion(data.obj(), offset, length,
++                            reinterpret_cast<jbyte*>(h->bytes.data()));
++    packet = h->bytes.data();
++  } else {
++    length = 0;
++  }
++  const int n =
++      h->codec->Decode(packet, length, h->pcm.data(), frame_size, fec != 0);
++  if (n > 0 && n <= frame_size) {
++    env->SetShortArrayRegion(pcm.obj(), pcm_offset,
++                             static_cast<jsize>(n * h->codec->channels()),
++                             h->pcm.data());
++  }
++  return n;
++}
++
++static jint JNI_StandaloneOpusDecoder_Offer(
++    JNIEnv* env,
++    jlong handle,
++    const jni_zero::JavaParamRef<jbyteArray>& data,
++    jint offset,
++    jint length) {
++  Handle* h = AsHandle(handle);
++  if (!h) return kInvalidState;
++  if (length <= 0 || length > static_cast<jint>(h->bytes.size()) ||
++      !InRange(env, data.obj(), offset, length)) {
++    return kBadArg;
++  }
++  env->GetByteArrayRegion(data.obj(), offset, length,
++                          reinterpret_cast<jbyte*>(h->bytes.data()));
++  return h->codec->OfferRedundancy(h->bytes.data(), length);
++}
++
++static jint JNI_StandaloneOpusDecoder_Recoverable(JNIEnv* env,
++                                                  jlong handle,
++                                                  jint frame_size) {
++  Handle* h = AsHandle(handle);
++  return h ? h->codec->RecoverableFrames(frame_size) : 0;
++}
++
++static jint JNI_StandaloneOpusDecoder_DecodeRecovered(
++    JNIEnv* env,
++    jlong handle,
++    jint distance_frames,
++    jint frame_size,
++    const jni_zero::JavaParamRef<jshortArray>& pcm,
++    jint pcm_offset) {
++  Handle* h = AsHandle(handle);
++  if (!h) return kInvalidState;
++  const jlong samples = static_cast<jlong>(frame_size) * h->codec->channels();
++  if (frame_size <= 0 || samples > static_cast<jlong>(h->pcm.size()) ||
++      !InRange(env, pcm.obj(), pcm_offset, samples)) {
++    return kBadArg;
++  }
++  const int n =
++      h->codec->DecodeRecovered(distance_frames, frame_size, h->pcm.data());
++  if (n > 0 && n <= frame_size) {
++    env->SetShortArrayRegion(pcm.obj(), pcm_offset,
++                             static_cast<jsize>(n * h->codec->channels()),
++                             h->pcm.data());
++  }
++  return n;
++}
++
++static void JNI_StandaloneOpusDecoder_ClearRedundancy(JNIEnv* env,
++                                                      jlong handle) {
++  Handle* h = AsHandle(handle);
++  if (h) h->codec->ClearRedundancy();
++}
++
++static jint JNI_StandaloneOpusDecoder_SetCtl(JNIEnv* env,
++                                             jlong handle,
++                                             jint request,
++                                             jint value) {
++  Handle* h = AsHandle(handle);
++  return h ? h->codec->DecoderSet(request, value) : kInvalidState;
++}
++
++static jint JNI_StandaloneOpusDecoder_GetCtl(
++    JNIEnv* env,
++    jlong handle,
++    jint request,
++    const jni_zero::JavaParamRef<jintArray>& value) {
++  Handle* h = AsHandle(handle);
++  return h ? GetCtl(env, h, false, request, value.obj()) : kInvalidState;
++}
++
++static jint JNI_StandaloneOpusDecoder_Reset(JNIEnv* env, jlong handle) {
++  Handle* h = AsHandle(handle);
++  return h ? h->codec->DecoderReset() : kInvalidState;
++}
++
++static void JNI_StandaloneOpusDecoder_Destroy(JNIEnv* env, jlong handle) {
++  delete AsHandle(handle);
++}
++
++}  // namespace jni
++}  // namespace webrtc
+diff --git a/sdk/objc/api/peerconnection/RTCStandaloneOpus.h b/sdk/objc/api/peerconnection/RTCStandaloneOpus.h
+new file mode 100644
+index 0000000..8880fc3
+--- /dev/null
++++ b/sdk/objc/api/peerconnection/RTCStandaloneOpus.h
+@@ -0,0 +1,286 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++#import <Foundation/Foundation.h>
++
++#import "RTCMacros.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++/**
++ * Opus encoder and decoder objects that run next to the calls, on the same libopus build as the
++ * calls (same bit-budget fixes, same CPU kernels, same neural networks), but on state of their
++ * own: they do not read or change the settings the calls use, and those do not reach them.
++ *
++ * Results: >= 0 success, < 0 a libopus code (RTCStandaloneOpusError*). The per-frame calls and the
++ * setters return codes and allocate nothing; only the initialisers fail with an NSError, and then
++ * no object exists, so audio is never passed through silently.
++ *
++ * Threading: use one object from one thread at a time. The encoder and the decoder are separate
++ * objects and may live on different threads. There is no shared state between objects.
++ *
++ * Buffers are plain memory owned by the caller; nothing is retained after a call returns.
++ */
++
++/** NSError domain of the initialisers; the error code is the libopus code. */
++RTC_EXTERN NSString *const RTC_CONSTANT_TYPE(RTCStandaloneOpusErrorDomain);
++
++typedef NS_ENUM(NSInteger, RTC_OBJC_TYPE(RTCStandaloneOpusError)) {
++  RTCStandaloneOpusErrorBadArg = -1,
++  RTCStandaloneOpusErrorBufferTooSmall = -2,
++  RTCStandaloneOpusErrorInternal = -3,
++  RTCStandaloneOpusErrorInvalidPacket = -4,
++  RTCStandaloneOpusErrorUnimplemented = -5,
++  RTCStandaloneOpusErrorInvalidState = -6,
++  RTCStandaloneOpusErrorAllocFail = -7,
++};
++
++typedef NS_ENUM(NSInteger, RTC_OBJC_TYPE(RTCStandaloneOpusApplication)) {
++  RTCStandaloneOpusApplicationVoip = 2048,
++  RTCStandaloneOpusApplicationAudio = 2049,
++  RTCStandaloneOpusApplicationRestrictedLowDelay = 2051,
++};
++
++/** Option bits of the initialisers. */
++typedef NS_OPTIONS(NSUInteger, RTC_OBJC_TYPE(RTCStandaloneOpusOptions)) {
++  /** Fail when deep redundancy is not compiled into this build. */
++  RTCStandaloneOpusOptionRequireRedundancy = 1,
++};
++
++/** Request numbers of setControl / getControl (libopus values). */
++typedef NS_ENUM(int, RTC_OBJC_TYPE(RTCStandaloneOpusControl)) {
++  RTCStandaloneOpusControlSetApplication = 4000,
++  RTCStandaloneOpusControlSetBitrate = 4002,
++  RTCStandaloneOpusControlSetMaxBandwidth = 4004,
++  RTCStandaloneOpusControlSetVbr = 4006,
++  RTCStandaloneOpusControlSetBandwidth = 4008,
++  RTCStandaloneOpusControlSetComplexity = 4010,
++  RTCStandaloneOpusControlSetInbandFec = 4012,
++  RTCStandaloneOpusControlSetPacketLossPercent = 4014,
++  RTCStandaloneOpusControlSetDtx = 4016,
++  RTCStandaloneOpusControlSetVbrConstraint = 4020,
++  RTCStandaloneOpusControlSetForceChannels = 4022,
++  RTCStandaloneOpusControlSetSignal = 4024,
++  RTCStandaloneOpusControlSetLsbDepth = 4036,
++  RTCStandaloneOpusControlSetExpertFrameDuration = 4040,
++  RTCStandaloneOpusControlSetPredictionDisabled = 4042,
++  RTCStandaloneOpusControlSetPhaseInversionDisabled = 4046,
++  /** In units of 10 ms, 0..100. */
++  RTCStandaloneOpusControlSetDredDuration = 4050,
++  RTCStandaloneOpusControlGetApplication = 4001,
++  RTCStandaloneOpusControlGetBitrate = 4003,
++  RTCStandaloneOpusControlGetMaxBandwidth = 4005,
++  RTCStandaloneOpusControlGetVbr = 4007,
++  RTCStandaloneOpusControlGetBandwidth = 4009,
++  RTCStandaloneOpusControlGetComplexity = 4011,
++  RTCStandaloneOpusControlGetInbandFec = 4013,
++  RTCStandaloneOpusControlGetPacketLossPercent = 4015,
++  RTCStandaloneOpusControlGetDtx = 4017,
++  RTCStandaloneOpusControlGetVbrConstraint = 4021,
++  RTCStandaloneOpusControlGetForceChannels = 4023,
++  RTCStandaloneOpusControlGetSignal = 4025,
++  RTCStandaloneOpusControlGetLsbDepth = 4037,
++  RTCStandaloneOpusControlGetExpertFrameDuration = 4041,
++  RTCStandaloneOpusControlGetPredictionDisabled = 4043,
++  RTCStandaloneOpusControlGetPhaseInversionDisabled = 4047,
++  RTCStandaloneOpusControlGetDredDuration = 4051,
++  /** Decoder only. */
++  RTCStandaloneOpusControlDecoderSetGain = 4034,
++  RTCStandaloneOpusControlDecoderGetGain = 4045,
++  RTCStandaloneOpusControlDecoderGetLastPacketDuration = 4039,
++  RTCStandaloneOpusControlDecoderGetSampleRate = 4029,
++  RTCStandaloneOpusControlDecoderSetComplexity = 4010,
++  RTCStandaloneOpusControlDecoderGetComplexity = 4011,
++  RTCStandaloneOpusControlDecoderGetBandwidth = 4009,
++  RTCStandaloneOpusControlDecoderSetPhaseInversionDisabled = 4046,
++  RTCStandaloneOpusControlDecoderGetPhaseInversionDisabled = 4047,
++  RTCStandaloneOpusControlDecoderGetPitch = 4033,
++};
++
++/** Values of the controls (libopus values). */
++typedef NS_ENUM(int, RTC_OBJC_TYPE(RTCStandaloneOpusValue)) {
++  RTCStandaloneOpusAuto = -1000,
++  RTCStandaloneOpusBitrateMax = -1,
++  RTCStandaloneOpusSignalVoice = 3001,
++  RTCStandaloneOpusSignalMusic = 3002,
++  RTCStandaloneOpusBandwidthNarrowband = 1101,
++  RTCStandaloneOpusBandwidthMediumband = 1102,
++  RTCStandaloneOpusBandwidthWideband = 1103,
++  RTCStandaloneOpusBandwidthSuperwideband = 1104,
++  RTCStandaloneOpusBandwidthFullband = 1105,
++  RTCStandaloneOpusFrameDuration2_5Ms = 5001,
++  RTCStandaloneOpusFrameDuration5Ms = 5002,
++  RTCStandaloneOpusFrameDuration10Ms = 5003,
++  RTCStandaloneOpusFrameDuration20Ms = 5004,
++  RTCStandaloneOpusFrameDuration40Ms = 5005,
++  RTCStandaloneOpusFrameDuration60Ms = 5006,
++  RTCStandaloneOpusFrameDuration80Ms = 5007,
++  RTCStandaloneOpusFrameDuration100Ms = 5008,
++  RTCStandaloneOpusFrameDuration120Ms = 5009,
++  RTCStandaloneOpusFrameDurationArg = 5010,
++};
++
++/** Bounds; input over these is refused with RTCStandaloneOpusErrorBadArg. */
++/** Largest packet, in and out (a packet with several coded frames is longer than 1275 bytes). */
++RTC_EXTERN const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxPacketBytes);  // 61440
++/** Largest output buffer -encode:... takes: the same limit. */
++RTC_EXTERN const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxEncodeBytes);  // 61440
++RTC_EXTERN const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxFrameMs);      // 120
++/** What one offered packet may reach back, in ms. */
++RTC_EXTERN const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxRedundancyMs);  // 1000
++RTC_EXTERN const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxRecoveredFrames);  // 16
++
++/** Queries about the library this build carries. Cheap; not for the per-frame path. */
++RTC_OBJC_EXPORT
++@interface RTC_OBJC_TYPE (RTCStandaloneOpus) : NSObject
++/** e.g. "libopus 1.6.1". (Not +version: that would override NSObject's class method.) */
+++ (NSString *)libraryVersion;
++/** One line: "lib=... deep_plc=0|1 redundancy=0|1 arch=N kernel=NAME". */
+++ (NSString *)buildInfo;
++/** Deep packet loss concealment compiled in (decoder complexity 5 or more). */
+++ (BOOL)isDeepPlcCompiled;
++/** Deep redundancy compiled in. */
+++ (BOOL)isRedundancyCompiled;
++- (instancetype)init NS_UNAVAILABLE;
++@end
++
++RTC_OBJC_EXPORT
++@interface RTC_OBJC_TYPE (RTCStandaloneOpusEncoder) : NSObject
++
++- (instancetype)init NS_UNAVAILABLE;
++
++/**
++ * sampleRateHz: 8000, 12000, 16000, 24000 or 48000. channels: 1 or 2. application:
++ * RTCStandaloneOpusApplication*. Returns nil and sets `error` (code = libopus code) when libopus
++ * refuses the combination.
++ */
++- (nullable instancetype)initWithSampleRate:(int)sampleRateHz
++                                   channels:(int)channels
++                                application:(int)application
++                                    options:(NSUInteger)options
++                                      error:(NSError *_Nullable *_Nullable)error
++    NS_DESIGNATED_INITIALIZER;
++
++@property(nonatomic, readonly) int sampleRateHz;
++@property(nonatomic, readonly) int channels;
++
++/**
++ * Encodes one frame of interleaved 16-bit PCM: `frameSize` samples per channel (a legal Opus
++ * frame length, 2.5 to 120 ms), `pcm` holds frameSize * channels samples. The packet goes to
++ * `out` (`maxBytes` long, 1 to RTCStandaloneOpusMaxEncodeBytes) and never exceeds it. Returns
++ * the packet length (1 for a discontinuous-transmission frame) or a negative code.
++ */
++- (int)encode:(const int16_t *)pcm
++    frameSize:(int)frameSize
++          out:(uint8_t *)out
++     maxBytes:(int)maxBytes;
++
++/** Sets an integer control (RTCStandaloneOpusControlSet*). Only the encoder's own coding controls. */
++- (int)setControl:(int)request value:(int32_t)value;
++/** Reads an integer control (RTCStandaloneOpusControlGet*). */
++- (int)getControl:(int)request value:(int32_t *)value;
++
++- (int)setBitrate:(int)bitsPerSecond;
++- (int)setVbr:(BOOL)enabled;
++- (int)setVbrConstraint:(BOOL)enabled;
++- (int)setComplexity:(int)complexity;
++- (int)setInbandFec:(BOOL)enabled;
++- (int)setPacketLossPercent:(int)percent;
++- (int)setDtx:(BOOL)enabled;
++- (int)setBandwidth:(int)bandwidth;
++- (int)setMaxBandwidth:(int)bandwidth;
++- (int)setSignal:(int)signal;
++- (int)setLsbDepth:(int)bits;
++- (int)setExpertFrameDuration:(int)duration;
++/**
++ * Deep redundancy on this encoder only: history per packet in units of 10 ms, 0..100 (0 = off).
++ * Negative code when not built in. Not the call setting (+setOpusDredDuration: of the factory).
++ */
++- (int)setDredDuration:(int)units10ms;
++
++/** Back to the state of a new encoder, settings kept. */
++- (int)reset;
++
++@end
++
++RTC_OBJC_EXPORT
++@interface RTC_OBJC_TYPE (RTCStandaloneOpusDecoder) : NSObject
++
++- (instancetype)init NS_UNAVAILABLE;
++
++/** Returns nil and sets `error` when libopus refuses the combination or options cannot be met. */
++- (nullable instancetype)initWithSampleRate:(int)sampleRateHz
++                                   channels:(int)channels
++                                    options:(NSUInteger)options
++                                      error:(NSError *_Nullable *_Nullable)error
++    NS_DESIGNATED_INITIALIZER;
++
++@property(nonatomic, readonly) int sampleRateHz;
++@property(nonatomic, readonly) int channels;
++
++/**
++ * Decodes one packet of `length` bytes into `pcm` (room for frameSize * channels samples).
++ * fec NO: decode the packet itself. fec YES: recover the frame BEFORE this packet from the
++ * in-band forward error correction it carries; `frameSize` is that earlier frame's length.
++ * Returns samples per channel, or a negative code. Hostile input returns a code.
++ */
++- (int)decode:(const uint8_t *)data
++       length:(int)length
++          pcm:(int16_t *)pcm
++    frameSize:(int)frameSize
++          fec:(BOOL)fec;
++
++/** Conceals a lost frame of `frameSize` samples per channel (deep concealment at complexity 5+). */
++- (int)concealPcm:(int16_t *)pcm frameSize:(int)frameSize;
++
++/**
++ * Deep redundancy. Offer a packet that arrived: returns how many samples before that packet its
++ * redundancy reaches (0 if none), or a negative code (Unimplemented when not built in). Replaces
++ * the previous offer. The neural pass is not run here.
++ */
++- (int)offerRedundancy:(const uint8_t *)data length:(int)length;
++/**
++ * Whole frames of `frameSize` the last offer can recover, at most
++ * RTCStandaloneOpusMaxRecoveredFrames; 0 when nothing was offered or it carries none.
++ */
++- (int)recoverableFramesForFrameSize:(int)frameSize;
++/**
++ * Decodes the frame `distanceFrames` frames before the offered packet (1 = the one just before)
++ * into `pcm`. Valid for 1 <= distanceFrames <= recoverableFrames; else BadArg. The first call
++ * after an offer runs the neural pass (once per offered packet); if it fails, this and the later
++ * calls for the same offer return Internal (-3). Recover the oldest missing frame
++ * first (largest distance), then decode the offered packet itself: the decoder state follows the
++ * timeline like it does with concealment.
++ */
++- (int)decodeRecovered:(int)distanceFrames frameSize:(int)frameSize pcm:(int16_t *)pcm;
++- (void)clearRedundancy;
++
++/**
++ * RTCStandaloneOpusControlDecoderSetComplexity (5 or more = deep concealment),
++ * ...DecoderSetGain, ...DecoderSetPhaseInversionDisabled. Any other request is Unimplemented.
++ */
++- (int)setControl:(int)request value:(int32_t)value;
++/**
++ * RTCStandaloneOpusControlDecoderGetComplexity, ...GetGain, ...GetPhaseInversionDisabled,
++ * ...GetLastPacketDuration, ...GetBandwidth, ...GetSampleRate, ...GetPitch. Any other request is
++ * Unimplemented.
++ */
++- (int)getControl:(int)request value:(int32_t *)value;
++- (int)setComplexity:(int)complexity;
++
++/**
++ * Back to the state of a new decoder; forgets the offered packet. The complexity, the gain and the
++ * other settings made with -setControl:value: are kept (libopus' reset keeps them).
++ */
++- (int)reset;
++
++@end
++
++NS_ASSUME_NONNULL_END
+diff --git a/sdk/objc/api/peerconnection/RTCStandaloneOpus.mm b/sdk/objc/api/peerconnection/RTCStandaloneOpus.mm
+new file mode 100644
+index 0000000..2b0a920
+--- /dev/null
++++ b/sdk/objc/api/peerconnection/RTCStandaloneOpus.mm
+@@ -0,0 +1,187 @@
++/*
++ *  Copyright 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++#import "RTCStandaloneOpus.h"
++
++#include <memory>
++#include <mutex>
++
++#import "helpers/NSString+StdString.h"
++#include "modules/audio_coding/codecs/opus/opus_standalone.h"
++
++NSString *const RTC_CONSTANT_TYPE(RTCStandaloneOpusErrorDomain) = @"RTCStandaloneOpusErrorDomain";
++const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxPacketBytes) = webrtc::kOpusStandaloneMaxPacketBytes;
++const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxEncodeBytes) = webrtc::kOpusStandaloneMaxEncodeBytes;
++const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxFrameMs) = webrtc::kOpusStandaloneMaxFrameMs;
++const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxRedundancyMs) =
++    webrtc::kOpusStandaloneMaxRedundancyMs;
++const int RTC_CONSTANT_TYPE(RTCStandaloneOpusMaxRecoveredFrames) =
++    webrtc::kOpusStandaloneMaxRecoveredFrames;
++
++namespace {
++constexpr int kInvalidState = -6;  // OPUS_INVALID_STATE
++
++NSError *MakeError(int code) {
++  return [NSError errorWithDomain:RTC_CONSTANT_TYPE(RTCStandaloneOpusErrorDomain)
++                             code:code
++                         userInfo:nil];
++}
++
++std::unique_ptr<webrtc::OpusStandalone> Build(
++    int rate, int channels, int application, bool enc, bool dec, NSUInteger options, NSError **error) {
++  int code = 0;
++  auto codec = webrtc::OpusStandalone::Create(
++      rate, channels, application, enc, dec, static_cast<int>(options), &code);
++  if (!codec && error) {
++    *error = MakeError(code < 0 ? code : -7);
++  }
++  return codec;
++}
++}  // namespace
++
++@implementation RTC_OBJC_TYPE (RTCStandaloneOpus)
+++ (NSString *)libraryVersion {
++  return [NSString stringForStdString:webrtc::OpusStandaloneBuildInfo().library];
++}
+++ (NSString *)buildInfo {
++  return [NSString stringForStdString:webrtc::OpusStandaloneBuildInfo().Line()];
++}
+++ (BOOL)isDeepPlcCompiled {
++  return webrtc::OpusStandaloneBuildInfo().deep_plc ? YES : NO;
++}
+++ (BOOL)isRedundancyCompiled {
++  return webrtc::OpusStandaloneBuildInfo().redundancy ? YES : NO;
++}
++@end
++
++@implementation RTC_OBJC_TYPE (RTCStandaloneOpusEncoder) {
++  std::unique_ptr<webrtc::OpusStandalone> _codec;
++  std::mutex _lock;
++}
++@synthesize sampleRateHz = _sampleRateHz;
++@synthesize channels = _channels;
++
++- (nullable instancetype)initWithSampleRate:(int)sampleRateHz
++                                   channels:(int)channels
++                                application:(int)application
++                                    options:(NSUInteger)options
++                                      error:(NSError **)error {
++  if ((self = [super init])) {
++    _codec = Build(sampleRateHz, channels, application, true, false, options, error);
++    if (!_codec) {
++      return nil;
++    }
++    _sampleRateHz = sampleRateHz;
++    _channels = channels;
++  }
++  return self;
++}
++
++- (int)encode:(const int16_t *)pcm
++    frameSize:(int)frameSize
++          out:(uint8_t *)out
++     maxBytes:(int)maxBytes {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->Encode(pcm, frameSize, out, maxBytes);
++}
++- (int)setControl:(int)request value:(int32_t)value {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->EncoderSet(request, value);
++}
++- (int)getControl:(int)request value:(int32_t *)value {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->EncoderGet(request, value);
++}
++- (int)setBitrate:(int)v { return [self setControl:4002 value:v]; }
++- (int)setVbr:(BOOL)v { return [self setControl:4006 value:v ? 1 : 0]; }
++- (int)setVbrConstraint:(BOOL)v { return [self setControl:4020 value:v ? 1 : 0]; }
++- (int)setComplexity:(int)v { return [self setControl:4010 value:v]; }
++- (int)setInbandFec:(BOOL)v { return [self setControl:4012 value:v ? 1 : 0]; }
++- (int)setPacketLossPercent:(int)v { return [self setControl:4014 value:v]; }
++- (int)setDtx:(BOOL)v { return [self setControl:4016 value:v ? 1 : 0]; }
++- (int)setBandwidth:(int)v { return [self setControl:4008 value:v]; }
++- (int)setMaxBandwidth:(int)v { return [self setControl:4004 value:v]; }
++- (int)setSignal:(int)v { return [self setControl:4024 value:v]; }
++- (int)setLsbDepth:(int)v { return [self setControl:4036 value:v]; }
++- (int)setExpertFrameDuration:(int)v { return [self setControl:4040 value:v]; }
++- (int)setDredDuration:(int)v { return [self setControl:4050 value:v]; }
++- (int)reset {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->EncoderReset();
++}
++@end
++
++@implementation RTC_OBJC_TYPE (RTCStandaloneOpusDecoder) {
++  std::unique_ptr<webrtc::OpusStandalone> _codec;
++  std::mutex _lock;
++}
++@synthesize sampleRateHz = _sampleRateHz;
++@synthesize channels = _channels;
++
++- (nullable instancetype)initWithSampleRate:(int)sampleRateHz
++                                   channels:(int)channels
++                                    options:(NSUInteger)options
++                                      error:(NSError **)error {
++  if ((self = [super init])) {
++    _codec = Build(sampleRateHz, channels, 0, false, true, options, error);
++    if (!_codec) {
++      return nil;
++    }
++    _sampleRateHz = sampleRateHz;
++    _channels = channels;
++  }
++  return self;
++}
++
++- (int)decode:(const uint8_t *)data
++       length:(int)length
++          pcm:(int16_t *)pcm
++    frameSize:(int)frameSize
++          fec:(BOOL)fec {
++  if (!data || length <= 0) {
++    return -1;  // OPUS_BAD_ARG; a lost frame goes through -concealPcm:frameSize:
++  }
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->Decode(data, length, pcm, frameSize, fec != NO);
++}
++- (int)concealPcm:(int16_t *)pcm frameSize:(int)frameSize {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->Decode(nullptr, 0, pcm, frameSize, false);
++}
++- (int)offerRedundancy:(const uint8_t *)data length:(int)length {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->OfferRedundancy(data, length);
++}
++- (int)recoverableFramesForFrameSize:(int)frameSize {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->RecoverableFrames(frameSize);
++}
++- (int)decodeRecovered:(int)distanceFrames frameSize:(int)frameSize pcm:(int16_t *)pcm {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->DecodeRecovered(distanceFrames, frameSize, pcm);
++}
++- (void)clearRedundancy {
++  std::lock_guard<std::mutex> g(_lock);
++  _codec->ClearRedundancy();
++}
++- (int)setControl:(int)request value:(int32_t)value {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->DecoderSet(request, value);
++}
++- (int)getControl:(int)request value:(int32_t *)value {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->DecoderGet(request, value);
++}
++- (int)setComplexity:(int)v { return [self setControl:4010 value:v]; }
++- (int)reset {
++  std::lock_guard<std::mutex> g(_lock);
++  return _codec->DecoderReset();
++}
++@end

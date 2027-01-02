@@ -1,5 +1,5 @@
 #!/bin/sh
-# gates.sh - binary gates G1-G12 for the M150 builds (Android, iOS, Windows; plan
+# gates.sh - binary gates G1-G13 for the M150 builds (Android, iOS, Windows; plan
 # webrtc-plan.md v2 §2.5). Stops at the FIRST failing gate (fail closed,
 # same convention as ci/assert-no-key-strings.sh: an inconclusive check is a
 # failure, never a pass-by-default).
@@ -491,6 +491,65 @@ else
 fi
 echo "::endgroup::"
 gate_ok G8
+
+# ---------------------------------------------------------------------------
+# G13 (P27) - the stand-alone Opus codec is in the artifact: the Java classes
+# StandaloneOpus, StandaloneOpusEncoder, StandaloneOpusDecoder and
+# StandaloneOpusException are in classes.jar, each with its native method names,
+# and the .so exports exactly the 19 JNI entry points (3 + 6 + 10) of the three
+# native classes. iOS: the framework's public headers declare RTCStandaloneOpus,
+# RTCStandaloneOpusEncoder and RTCStandaloneOpusDecoder, and every Mach-O slice
+# carries the classes and their core selectors. The codec's own C symbols stay
+# unexported (G5 is unchanged and still the gate for that). Windows: the
+# codec has no binding there, nothing to check.
+# ---------------------------------------------------------------------------
+echo "::group::G13: stand-alone Opus codec present"
+if [ "$PLATFORM" = windows ]; then
+  echo "G13: skipped on windows (no binding of the stand-alone codec)"
+elif [ "$PLATFORM" = android ]; then
+  CJ13="$AAR_SCAN/classes.jar"
+  [ -f "$CJ13" ] || gate_fail "G13 (no classes.jar in AAR)"
+  LIST13=$(unzip -l "$CJ13" | awk '{print $4}')
+  for c in StandaloneOpus StandaloneOpusEncoder StandaloneOpusDecoder StandaloneOpusException; do
+    printf '%s\n' "$LIST13" | grep -qx "org/webrtc/$c.class" || gate_fail "G13 (org/webrtc/$c.class not in classes.jar)"
+  done
+  unzip -p "$CJ13" org/webrtc/StandaloneOpusEncoder.class | grep -a -q -F 'nativeEncode' || gate_fail "G13 (StandaloneOpusEncoder.class lacks nativeEncode)"
+  unzip -p "$CJ13" org/webrtc/StandaloneOpusDecoder.class | grep -a -q -F 'nativeDecodeRecovered' || gate_fail "G13 (StandaloneOpusDecoder.class lacks nativeDecodeRecovered)"
+  unzip -p "$CJ13" org/webrtc/StandaloneOpus.class | grep -a -q -F 'nativeBuildInfo' || gate_fail "G13 (StandaloneOpus.class lacks nativeBuildInfo)"
+  N13=0
+  for f in $BINARIES; do
+    for m in Create Encode SetCtl GetCtl Reset Destroy; do
+      grep -a -q -F "Java_org_webrtc_StandaloneOpusEncoder_native$m" "$f" || gate_fail "G13 (no Java_org_webrtc_StandaloneOpusEncoder_native$m export in $f)"
+      N13=$((N13 + 1))
+    done
+    for m in Create Decode Offer Recoverable DecodeRecovered ClearRedundancy SetCtl GetCtl Reset Destroy; do
+      grep -a -q -F "Java_org_webrtc_StandaloneOpusDecoder_native$m" "$f" || gate_fail "G13 (no Java_org_webrtc_StandaloneOpusDecoder_native$m export in $f)"
+      N13=$((N13 + 1))
+    done
+    for m in Version BuildInfo Flags; do
+      grep -a -q -F "Java_org_webrtc_StandaloneOpus_native$m" "$f" || gate_fail "G13 (no Java_org_webrtc_StandaloneOpus_native$m export in $f)"
+      N13=$((N13 + 1))
+    done
+  done
+  echo "G13: $N13 stand-alone codec JNI exports found (19 per binary)"
+else
+  HDR13=$(find "$ARTIFACT" -path '*/Headers/*' -name '*.h' -exec grep -l 'RTCStandaloneOpusDecoder' {} + 2>/dev/null | head -1)
+  [ -n "$HDR13" ] || gate_fail "G13 (no public header under Headers/ declares RTCStandaloneOpusDecoder in $ARTIFACT)"
+  for c in RTCStandaloneOpus RTCStandaloneOpusEncoder RTCStandaloneOpusDecoder; do
+    grep -q -F "$c" "$HDR13" || gate_fail "G13 ($HDR13 does not declare $c)"
+  done
+  for sel in 'encode:' 'offerRedundancy:' 'decodeRecovered:' 'concealPcm:' 'initWithSampleRate:'; do
+    grep -q -F "$sel" "$HDR13" || gate_fail "G13 ($HDR13 does not declare $sel)"
+  done
+  for f in $BINARIES; do
+    for n in RTCStandaloneOpusEncoder RTCStandaloneOpusDecoder 'offerRedundancy:length:' 'decodeRecovered:frameSize:pcm:' 'encode:frameSize:out:maxBytes:'; do
+      grep -a -q -F "$n" "$f" 2>/dev/null || gate_fail "G13 ($n not found in Mach-O slice $f)"
+    done
+  done
+  echo "G13: RTCStandaloneOpus classes declared in $HDR13 and present in every slice"
+fi
+echo "::endgroup::"
+gate_ok G13
 
 # ---------------------------------------------------------------------------
 # G10 - Android only: every .class file in classes.jar must be Java 17 or

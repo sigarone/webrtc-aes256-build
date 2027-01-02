@@ -1,0 +1,73 @@
+#!/bin/sh
+# gn-wiring-check.sh - configure-only check of the Android build wiring of the stand-alone Opus codec (P27).
+# It runs in minutes, before any compile: a wiring error (a poison rule, a missing dependency, a source
+# that lands in the wrong target) fails here and not at the end of the long AAR build.
+#
+# usage: gn-wiring-check.sh <webrtc_src> [<out_dir>]
+#   <webrtc_src>  the WebRTC source tree synced for android (sync.sh ... android,unix) with the series
+#                 applied (apply-series.sh <src> android). Nothing is compiled.
+# Checks, all on the Android arm64 configuration the release build uses:
+#   1. gn gen succeeds (this is where the webrtc.gni poison rule is enforced: a target that is visible
+#      to everyone and does not allow the poison "audio_codecs" may not reach the codec target);
+#   2. gn check of the three targets P27 touches (include rules, generated headers);
+#   3. the JNI file is in standalone_opus_jni, not in peerconnection_jni, and the codec is not a
+#      dependency of peerconnection_jni;
+#   4. the shipped shared library reaches standalone_opus_jni (so the 19 JNI exports are linked in);
+#   5. the four Java classes are sources of the public Java library, the three native classes of the
+#      generated JNI header target.
+# exit: 0 ok | 1 a check failed | 2 usage / tooling problem
+set -eu
+[ $# -ge 1 ] || { echo "usage: $0 <webrtc_src> [<out_dir>]" >&2; exit 2; }
+SRC=$1
+OUT=${2:-out/wiring-android}
+cd "$SRC"
+GN=""
+for c in buildtools/linux64/gn "$(command -v gn 2>/dev/null || true)"; do
+  if [ -n "$c" ] && [ -x "$c" ]; then GN=$c; break; fi
+done
+[ -n "$GN" ] || { echo "::error::no gn (buildtools/linux64/gn or PATH)" >&2; exit 2; }
+
+fail() { echo "::error::gn wiring: $1" >&2; exit 1; }
+
+echo "::group::gn gen (android arm64)"
+"$GN" gen "$OUT" --args='target_os="android" target_cpu="arm64" is_debug=false is_component_build=false rtc_include_tests=false rtc_build_examples=false rtc_build_tools=false rtc_enable_symbol_export=true use_rtti=true treat_warnings_as_errors=false is_java_debug=false rtc_qaudion_transport_strict=true' \
+  || fail "gn gen failed (a poison rule or a missing dependency shows here)"
+echo "::endgroup::"
+
+echo "::group::gn check of the targets P27 touches"
+for t in //modules/audio_coding:opus_standalone //sdk/android:standalone_opus_jni //sdk/android:peerconnection_jni //sdk/android:libjingle_peerconnection_jni; do
+  "$GN" check "$OUT" "$t" || fail "gn check $t"
+done
+echo "::endgroup::"
+
+desc() { "$GN" desc "$OUT" "$1" "$2" 2>&1; }
+
+desc //sdk/android:standalone_opus_jni sources | grep -q 'src/jni/pc/standalone_opus.cc' \
+  || fail "standalone_opus.cc is not a source of standalone_opus_jni"
+if desc //sdk/android:peerconnection_jni sources | grep -q 'standalone_opus'; then
+  fail "standalone_opus.cc is still a source of peerconnection_jni (it may not depend on the poisonous codec)"
+fi
+# reaches <from> <to>: 0 when gn prints a path, 1 when it says there is none. A gn that fails, or prints
+# anything else, fails the check (it must never pass by default).
+reaches() {
+  rp_out=$("$GN" path "$OUT" "$1" "$2" 2>&1) || fail "gn path $1 $2 itself failed: $rp_out"
+  case $rp_out in
+    *"No paths found"*) return 1 ;;
+    *//*) return 0 ;;
+    *) fail "gn path $1 $2 printed neither a path nor 'No paths found': $rp_out" ;;
+  esac
+}
+if reaches //sdk/android:peerconnection_jni //modules/audio_coding:opus_standalone; then
+  fail "peerconnection_jni reaches the codec target"
+fi
+reaches //sdk/android:libjingle_peerconnection_so //sdk/android:standalone_opus_jni ||
+  fail "libjingle_peerconnection_so does not reach standalone_opus_jni (the JNI exports would not ship)"
+reaches //sdk/android:libjingle_peerconnection_so //modules/audio_coding:opus_standalone ||
+  fail "libjingle_peerconnection_so does not reach the codec"
+
+N=$(desc //sdk/android:libjingle_peerconnection_java sources | grep -c 'api/org/webrtc/StandaloneOpus\(Decoder\|Encoder\|Exception\)\?\.java' || true)
+[ "$N" = 4 ] || fail "libjingle_peerconnection_java lists $N of the 4 StandaloneOpus*.java files"
+N=$(desc //sdk/android:generated_peerconnection_jni sources | grep -c 'api/org/webrtc/StandaloneOpus\(Decoder\|Encoder\)\?\.java' || true)
+[ "$N" = 3 ] || fail "generated_peerconnection_jni lists $N of the 3 native StandaloneOpus classes"
+
+echo "gn wiring: ok"

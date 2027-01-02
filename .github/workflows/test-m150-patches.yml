@@ -136,6 +136,27 @@ jobs:
             ctrl/m150/patches/P25-opus-dred-send.patch \
             "$RUNNER_TEMP/opus-ref" "$RUNNER_TEMP/dred-host"
 
+      # The stand-alone Opus codec (P27), compiled from the patched tree on its own against the pinned
+      # libopus and run under AddressSanitizer and UndefinedBehaviorSanitizer: bit-exact against plain
+      # libopus with the same controls, hostile input, and independence from the engine's own call codec
+      # (opus_interface.cc and the process-wide tuning are compiled into the same test).
+      - name: Opus stand-alone codec (host test, sanitizers)
+        if: matrix.config == 'strict'
+        run: |
+          set -euo pipefail
+          JOBS=$(nproc) bash ctrl/m150/tests/opus-standalone/run-host-tests.sh \
+            "$WORKDIR/src" "$RUNNER_TEMP/opus-ref" "$RUNNER_TEMP/standalone-host"
+
+      # The same codec through its Java classes and JNI file in a real JVM (-Xcheck:jni, AddressSanitizer),
+      # on the libopus the previous step built. The generated jni_zero glue is written by hand for the
+      # test; the AAR build itself is what checks the generated side (gate G13 checks the result).
+      - name: Opus stand-alone codec (JNI test in a JVM)
+        if: matrix.config == 'strict'
+        run: |
+          set -euo pipefail
+          bash ctrl/m150/tests/opus-standalone/jni/run-jni-test.sh \
+            "$WORKDIR/src" "$RUNNER_TEMP/standalone-host"
+
       - name: Add the Q-Audion unit tests (T6 tuning, T11 strict negatives; not part of the shipped series)
         run: |
           set -euo pipefail
@@ -216,3 +237,32 @@ jobs:
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-v1-${{ matrix.config }}-${{ hashFiles('ctrl/m150/patches/**', 'ctrl/m150/series', 'ctrl/m150/ci/sync.sh', 'ctrl/m150/kat/**') }}
+
+  # Configure-only check of the Android build wiring (P27 and any later target change): the tree is
+  # synced for Android and the series applied, then `gn gen` + `gn check` run, with no compile. A poison
+  # rule, a missing dependency or a source in the wrong target fails here in minutes instead of at the
+  # end of the multi-hour AAR build (m150/ci/gn-wiring-check.sh lists what is checked).
+  android-wiring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout this repo (patches + scripts)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: ctrl
+          persist-credentials: false
+
+      - name: Sync M150 source for Android (pinned, hard-verified)
+        run: |
+          set -euo pipefail
+          bash ctrl/m150/ci/sync.sh "$WORKDIR" "$WEBRTC_REF" android,unix
+
+      - name: Apply patch series (android)
+        run: |
+          set -euo pipefail
+          bash ctrl/m150/apply-series.sh "$WORKDIR/src" android
+
+      - name: gn gen and gn check of the Android targets (no compile)
+        run: |
+          set -euo pipefail
+          bash ctrl/m150/ci/gn-wiring-check.sh "$WORKDIR/src" out/wiring-android
