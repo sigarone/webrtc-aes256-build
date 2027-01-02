@@ -20,7 +20,9 @@ binaries stay exactly what the apps get.
        modules/audio_coding/codecs/opus/audio_encoder_opus_unittest.cc (P13:
        the app's ceiling on the Opus coded band, driven through the real
        AudioEncoderOpusImpl with the 60 ms / 32 kbps CBR wire policy), and
-       T22 (P19: the loss-protection policy sw3 through the real encoder).
+       T22 (P19: the loss-protection policy sw3 through the real encoder), T23 (P4d: the
+       opus-enc / opus-dec lines) and T24/T25 (P25/P26: deep redundancy, send side through
+       the real encoder and receive side through the real decoder).
        The upstream test PacketLossRateUpperBounded describes the floor mode
        and is run with the policy off (anchor-checked edit).
 
@@ -188,7 +190,9 @@ def patch_opus_encoder_test(src):
     for anchor, extra, before in (("#include <cstdint>\n", "#include <cstdio>\n", False),
                                   ("#include <optional>\n", "#include <regex>\n", False),
                                   ('#include "modules/audio_coding/codecs/opus/audio_encoder_opus.h"\n',
-                                   '#include "modules/audio_coding/codecs/opus/audio_decoder_opus.h"\n', True)):
+                                   '#include "modules/audio_coding/codecs/opus/audio_decoder_opus.h"\n', True),
+                                  ('#include "modules/audio_coding/codecs/opus/audio_encoder_opus.h"\n',
+                                   '#include "modules/audio_coding/codecs/opus/opus_dred_recovery.h"\n', False)):
         if anchor not in text:
             die("anchor '%s' not found in audio_encoder_opus_unittest.cc" % anchor.strip())
         text = text.replace(anchor, (extra + anchor) if before else (anchor + extra), 1)

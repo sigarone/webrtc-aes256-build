@@ -1,0 +1,416 @@
+Opus: deep redundancy (DRED), receive side. On by default, inert without loss.
+
+AudioDecoderOpusImpl::ParsePayload() keeps splitting a packet into the primary
+frame (priority 0) and the in-band FEC frame (priority 1). It now also watches
+the RTP timestamps of the primary frames: when frames are missing before a
+packet (a gap that is a whole number of packet durations, at most ten seconds)
+it reads the redundancy that packet carries and offers the missing frames that
+the redundancy covers as extra frames of priority 2, oldest first. A packet
+that directly follows its predecessor costs one comparison; only a gap reaches
+the parsing. The neural decoding of the redundancy runs lazily, once per
+packet, when the jitter buffer first takes one of its frames for playout, and
+each frame is decoded on its own when playout reaches it (so a long burst is
+never decoded in one call). A frame the buffer drops undecoded costs nothing
+and is counted as late. A frame for a time that a real packet or an in-band FEC
+frame covers is dropped by the buffer's existing priority rule (lower priority
+value wins) and counted as superseded. If the redundancy cannot be decoded the
+frame is decoded with the codec's own concealment, which is what the buffer
+would have played without it. An unknown redundancy format version is ignored
+by the library, so such a packet decodes as before and carries no recoverable
+frames. Mono streams only.
+
+NetEq: frames of priority 2 or more are audio re-created from the packet that
+arrived, not arrivals. They are inserted after the packet's own frames and
+never treated as arrivals: not passed to the arrival statistics (their old
+timestamps would look like reordered packets and make the jitter target grow
+on every loss), not counted as secondary packets received, and not counted as
+secondary packets discarded when the buffer drops them (the standard FEC
+counters keep meaning in-band FEC only; the decoder counts these frames in its
+own counters). A frame that lies behind the position the decoded audio has
+reached is not inserted (it could not be played); of the others, at most as
+many are inserted as fit into the free slots of the packet buffer minus two
+kept for real packets, and at most 16, the newest ones (they end where the
+real audio of the packet begins). A full packet buffer is flushed by the next
+insertion, real packets included, so recovered frames never fill it. Frames
+not inserted are counted as late by the decoder. PacketBuffer gets FreeSlots().
+A real or in-band FEC packet that meets a full buffer evicts the oldest recovered
+frame instead of flushing (flush only when the buffer holds none, as before), so
+the presence of recovered frames never makes a flush happen earlier; a recovered
+frame meeting a full buffer is dropped.
+
+The decoder drops the position of the recovery when the receive switch
+changes, so the first packet after it is turned back on is the start of a
+stream, not a gap.
+
+qaudion::SetOpusDredReceive(false) turns the recovery off; the default is on.
+Counters (process-wide, qaudion::OpusDredStats()): gaps, missing frames,
+carrier packets, frames offered, played, late, superseded, audio played in ms,
+errors.
+
+Applies in the webrtc source directory, after P25.
+
+diff --git a/modules/audio_coding/codecs/opus/audio_decoder_opus.cc b/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
+index 434177f..d0c7bd2 100644
+--- a/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
++++ b/modules/audio_coding/codecs/opus/audio_decoder_opus.cc
+@@ -14,6 +14,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <span>
+ #include <utility>
+ #include <vector>
+@@ -21,13 +22,105 @@
+ #include "api/audio_codecs/audio_decoder.h"
+ #include "api/field_trials_view.h"
+ #include "modules/audio_coding/codecs/opus/audio_coder_opus_common.h"
++#include "modules/audio_coding/codecs/opus/opus_dred_recovery.h"
++#include "modules/audio_coding/codecs/opus/opus_inst.h"
+ #include "modules/audio_coding/codecs/opus/opus_interface.h"
+ #include "rtc_base/buffer.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
++#include "rtc_base/qaudion_tuning.h"
+ 
+ namespace webrtc {
+ 
++namespace {
++
++// Folds what the recovery counted since the last call into the process-wide
++// totals (qaudion::OpusDredStats()).
++void PublishDredCounters(OpusDredRecovery& recovery, int sample_rate_hz) {
++  const OpusDredRxCounters d = recovery.TakeDelta();
++  qaudion::OpusDredRxTotals t;
++  t.gaps = d.gaps;
++  t.missing_frames = d.missing_frames;
++  t.carriers = d.carriers;
++  t.frames_offered = d.frames_offered;
++  t.frames_played = d.frames_played;
++  t.frames_late = d.frames_late;
++  t.frames_superseded = d.frames_superseded;
++  t.ms_played = sample_rate_hz > 0 ? d.samples_played * 1000 /
++                                         static_cast<uint64_t>(sample_rate_hz)
++                                   : 0;
++  t.errors = d.errors;
++  qaudion::AddOpusDredRx(t);
++}
++
++// One missing frame, recovered from the redundancy of a later packet. It is
++// decoded lazily, when the jitter buffer takes it for playout: a frame that
++// the buffer drops (too late, or replaced by a real frame) costs no decoding,
++// and the first decoded frame of a packet runs the networks once for all of
++// that packet's frames. The frames of a packet are decoded one by one as the
++// playout reaches them, so a long burst never turns into one long call.
++class DredFrame final : public AudioDecoder::EncodedAudioFrame {
++ public:
++  DredFrame(std::shared_ptr<OpusDredRecovery> recovery,
++            std::shared_ptr<OpusDredRecovery::Parsed> parsed,
++            std::shared_ptr<OpusDredRecovery::Fate> fate,
++            int offset_samples,
++            OpusDecoder* decoder,
++            int duration_samples,
++            int sample_rate_hz)
++      : recovery_(std::move(recovery)),
++        parsed_(std::move(parsed)),
++        fate_(std::move(fate)),
++        offset_samples_(offset_samples),
++        decoder_(decoder),
++        duration_samples_(duration_samples),
++        sample_rate_hz_(sample_rate_hz) {}
++
++  ~DredFrame() override {
++    recovery_->OnFrameDestroyed(fate_);
++    PublishDredCounters(*recovery_, sample_rate_hz_);
++  }
++
++  size_t Duration() const override {
++    return static_cast<size_t>(duration_samples_);
++  }
++
++  bool IsDtxPacket() const override { return false; }
++
++  std::optional<DecodeResult> Decode(
++      std::span<int16_t> decoded) const override {
++    if (decoded.size() < static_cast<size_t>(duration_samples_)) {
++      return std::nullopt;
++    }
++    int samples = recovery_->Decode(decoder_, parsed_.get(), fate_,
++                                    offset_samples_, decoded.data(),
++                                    duration_samples_);
++    if (samples <= 0) {
++      // The redundancy could not be decoded: what the jitter buffer would
++      // have played without this frame, the codec's own concealment.
++      samples = opus_decode(decoder_, nullptr, 0, decoded.data(),
++                            duration_samples_, 0);
++    }
++    PublishDredCounters(*recovery_, sample_rate_hz_);
++    if (samples <= 0) {
++      return std::nullopt;
++    }
++    return DecodeResult{.num_decoded_samples = static_cast<size_t>(samples),
++                        .speech_type = AudioDecoder::kSpeech};
++  }
++
++ private:
++  const std::shared_ptr<OpusDredRecovery> recovery_;
++  const std::shared_ptr<OpusDredRecovery::Parsed> parsed_;
++  const std::shared_ptr<OpusDredRecovery::Fate> fate_;
++  const int offset_samples_;
++  OpusDecoder* const decoder_;
++  const int duration_samples_;
++  const int sample_rate_hz_;
++};
++
++}  // namespace
++
+ AudioDecoderOpusImpl::AudioDecoderOpusImpl(const FieldTrialsView& field_trials,
+                                            size_t num_channels,
+                                            int sample_rate_hz)
+@@ -45,6 +138,9 @@ AudioDecoderOpusImpl::AudioDecoderOpusImpl(const FieldTrialsView& field_trials,
+       WebRtcOpus_DecoderCreate(&dec_state_, channels_, sample_rate_hz_);
+   RTC_DCHECK(error == 0);
+   WebRtcOpus_DecoderInit(dec_state_);
++  if (channels_ == 1 && WebRtcOpus_DredCompiled() == 1) {
++    dred_ = std::make_shared<OpusDredRecovery>(sample_rate_hz_);
++  }
+ 
+   // Q-Audion: one self-verification log line per process, not per decoder
+   // instance (a single call can recreate this decoder, e.g. on codec
+@@ -84,6 +180,25 @@ std::vector<AudioDecoder::ParseResult> AudioDecoderOpusImpl::ParsePayload(
+     uint32_t timestamp) {
+   std::vector<ParseResult> results;
+ 
++  // Deep redundancy: when frames are missing before this packet, read the
++  // redundancy it carries and offer the frames it covers. Nothing happens on a
++  // packet that follows its predecessor directly (no gap), so a call without
++  // loss never reaches the networks. Done before the payload is moved below.
++  OpusDredRecovery::Result recovered;
++  int recovered_duration = 0;
++  const bool dred_receive = qaudion::OpusDredReceive();
++  if (dred_ && dred_receive != dred_receive_was_on_) {
++    dred_->Reset();
++    dred_receive_was_on_ = dred_receive;
++  }
++  if (dred_ && dred_receive) {
++    recovered_duration = PacketDuration(payload.data(), payload.size());
++    if (recovered_duration > 0) {
++      recovered = dred_->OnPacket(payload.data(), payload.size(), timestamp,
++                                  recovered_duration);
++    }
++  }
++
+   if (PacketHasFec(payload.data(), payload.size())) {
+     const int duration =
+         PacketDurationRedundant(payload.data(), payload.size());
+@@ -92,10 +207,27 @@ std::vector<AudioDecoder::ParseResult> AudioDecoderOpusImpl::ParsePayload(
+     std::unique_ptr<EncodedAudioFrame> fec_frame(
+         new OpusFrame(this, std::move(payload_copy), false));
+     results.emplace_back(timestamp - duration, 1, std::move(fec_frame));
++    if (dred_) {
++      // A frame of the in-band FEC replaces a recovered one of the same time.
++      dred_->NoteCovered(timestamp - duration);
++    }
+   }
+   std::unique_ptr<EncodedAudioFrame> frame(
+       new OpusFrame(this, std::move(payload), true));
+   results.emplace_back(timestamp, 0, std::move(frame));
++
++  // Priority 2: below the packet's own frame (0) and the in-band FEC frame
++  // (1), which win when the jitter buffer holds two frames for one time.
++  for (const OpusDredRecovery::Frame& f : recovered.frames) {
++    results.emplace_back(
++        f.timestamp, 2,
++        std::make_unique<DredFrame>(dred_, recovered.parsed, f.fate,
++                                    f.offset_samples, dec_state_->decoder,
++                                    recovered_duration, sample_rate_hz_));
++  }
++  if (dred_) {
++    PublishDredCounters(*dred_, sample_rate_hz_);
++  }
+   return results;
+ }
+ 
+@@ -137,6 +269,9 @@ int AudioDecoderOpusImpl::DecodeRedundantInternal(const uint8_t* encoded,
+ 
+ void AudioDecoderOpusImpl::Reset() {
+   WebRtcOpus_DecoderInit(dec_state_);
++  if (dred_) {
++    dred_->Reset();
++  }
+ }
+ 
+ int AudioDecoderOpusImpl::PacketDuration(const uint8_t* encoded,
+diff --git a/modules/audio_coding/codecs/opus/audio_decoder_opus.h b/modules/audio_coding/codecs/opus/audio_decoder_opus.h
+index c36f4b1..5f9b007 100644
+--- a/modules/audio_coding/codecs/opus/audio_decoder_opus.h
++++ b/modules/audio_coding/codecs/opus/audio_decoder_opus.h
+@@ -14,6 +14,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <memory>
+ #include <vector>
+ 
+ #include "api/audio_codecs/audio_decoder.h"
+@@ -23,6 +24,8 @@
+ 
+ namespace webrtc {
+ 
++class OpusDredRecovery;  // opus_dred_recovery.h, used in the .cc only.
++
+ class AudioDecoderOpusImpl final : public AudioDecoder {
+  public:
+   explicit AudioDecoderOpusImpl(const FieldTrialsView& field_trails,
+@@ -63,6 +66,14 @@ class AudioDecoderOpusImpl final : public AudioDecoder {
+   const size_t channels_;
+   const int sample_rate_hz_;
+   const bool generate_plc_;
++  // Recovery of lost frames from the deep redundancy of later packets (mono
++  // streams, libopus built with it). Null otherwise. Shared with the frame
++  // objects it hands out, which report back when they are destroyed.
++  std::shared_ptr<OpusDredRecovery> dred_;
++  // The receive switch as last seen; the position of the recovery is dropped
++  // whenever it changes, so that the first packet after the switch is turned
++  // back on is the start of a stream and not a gap of everything in between.
++  bool dred_receive_was_on_ = true;
+ };
+ 
+ }  // namespace webrtc
+diff --git a/modules/audio_coding/neteq/neteq_impl.cc b/modules/audio_coding/neteq/neteq_impl.cc
+index 3b5f764..339623c 100644
+--- a/modules/audio_coding/neteq/neteq_impl.cc
++++ b/modules/audio_coding/neteq/neteq_impl.cc
+@@ -49,6 +49,7 @@
+ #include "modules/audio_coding/neteq/normal.h"
+ #include "modules/audio_coding/neteq/packet.h"
+ #include "modules/audio_coding/neteq/packet_buffer.h"
++#include "modules/audio_coding/neteq/recovered_frame_budget.h"
+ #include "modules/audio_coding/neteq/preemptive_expand.h"
+ #include "modules/audio_coding/neteq/red_payload_splitter.h"
+ #include "modules/audio_coding/neteq/statistics_calculator.h"
+@@ -344,6 +345,24 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
+     }
+   }
+ 
++  // Frames with codec level 2 or more are audio the decoder re-created from the
++  // redundancy of this packet for time that was lost (see AudioDecoderOpusImpl).
++  // They are neither secondary packets that arrived nor arrivals: they are not
++  // counted in the FEC statistics and not fed to the arrival statistics (their
++  // old timestamps would look like reordered packets and make the jitter
++  // target grow on every loss). They are inserted after the real packets, and
++  // only as far as they fit, see below.
++  std::list<Packet> recovered_frames;
++  for (auto it = parsed_packet_list.begin(); it != parsed_packet_list.end();) {
++    if (it->priority.codec_level >= 2) {
++      auto next = std::next(it);
++      recovered_frames.splice(recovered_frames.end(), parsed_packet_list, it);
++      it = next;
++    } else {
++      ++it;
++    }
++  }
++
+   // Calculate the number of primary (non-FEC/RED) packets.
+   const size_t number_of_primary_packets = std::count_if(
+       parsed_packet_list.begin(), parsed_packet_list.end(),
+@@ -389,6 +408,32 @@ int NetEqImpl::InsertPacket(const RTPHeader& rtp_header,
+     new_codec_ = true;
+   }
+ 
++  if (!recovered_frames.empty()) {
++    // Frames that would be played: not behind the position the decoded audio
++    // has reached (the same rule that discards old packets), and only when
++    // the timeline is known (no flush, no codec change just now).
++    std::vector<Packet> playable;
++    if (!buffer_flush_occured && !new_codec_) {
++      const uint32_t position = sync_buffer_->end_timestamp();
++      for (Packet& frame : recovered_frames) {
++        if (static_cast<int32_t>(frame.timestamp - position) >= 0) {
++          playable.push_back(std::move(frame));
++        }
++      }
++    }
++    // A full packet buffer is flushed by the next insertion, real packets
++    // included: keep free slots for them and insert the newest frames (they
++    // end where the real audio begins), at most a fixed number per packet.
++    const size_t keep = RecoveredFramesToKeep(
++        playable.size(), packet_buffer_->FreeSlots(),
++        kRecoveredFramesReserveSlots, kRecoveredFramesMaxPerPacket);
++    for (size_t i = playable.size() - keep; i < playable.size(); ++i) {
++      packet_buffer_->InsertPacket(std::move(playable[i]));
++    }
++    // Whatever was not inserted is destroyed here; the decoder counts it as
++    // late (recovered, never played).
++  }
++
+   if (current_rtp_payload_type_) {
+     RTC_DCHECK(decoder_database_->GetDecoderInfo(*current_rtp_payload_type_))
+         << "Payload type " << static_cast<int>(*current_rtp_payload_type_)
+diff --git a/modules/audio_coding/neteq/packet_buffer.cc b/modules/audio_coding/neteq/packet_buffer.cc
+index 65f2604..6ba9a0c 100644
+--- a/modules/audio_coding/neteq/packet_buffer.cc
++++ b/modules/audio_coding/neteq/packet_buffer.cc
+@@ -26,6 +26,7 @@
+ #include "api/neteq/tick_timer.h"
+ #include "modules/audio_coding/neteq/decoder_database.h"
+ #include "modules/audio_coding/neteq/packet.h"
++#include "modules/audio_coding/neteq/recovered_frame_budget.h"
+ #include "modules/audio_coding/neteq/statistics_calculator.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
+@@ -94,9 +95,21 @@ int PacketBuffer::InsertPacket(Packet&& packet) {
+ 
+   if (buffer_.size() >= max_number_of_packets_) {
+     // Buffer is full.
+-    Flush();
+-    return_val = kFlushed;
+-    RTC_LOG(LS_WARNING) << "Packet buffer flushed.";
++    if (packet.priority.codec_level >= 2) {
++      // A frame re-created from redundancy never evicts anything and never
++      // causes a flush: it is dropped (the decoder counts it as late).
++      return return_val;
++    }
++    // A real packet or an in-band FEC frame makes room by evicting the oldest
++    // recovered frame, so that the recovered frames never make a flush happen
++    // earlier than it would without them. With none in the buffer this is the
++    // flush it always was.
++    if (!EvictOldestRecoveredFrame(
++            buffer_, [](const Packet& p) { return p.priority.codec_level; })) {
++      Flush();
++      return_val = kFlushed;
++      RTC_LOG(LS_WARNING) << "Packet buffer flushed.";
++    }
+   }
+ 
+   // Get an iterator pointing to the place in the buffer where the new packet
+@@ -273,6 +286,11 @@ bool PacketBuffer::ContainsDtxOrCngPacket(
+ }
+ 
+ void PacketBuffer::LogPacketDiscarded(int codec_level) {
++  if (codec_level >= 2) {
++    // A frame re-created from redundancy is neither a packet nor an FEC
++    // packet that arrived; the decoder counts what becomes of it.
++    return;
++  }
+   if (codec_level > 0) {
+     stats_->SecondaryPacketsDiscarded(1);
+   } else {
+diff --git a/modules/audio_coding/neteq/packet_buffer.h b/modules/audio_coding/neteq/packet_buffer.h
+index 478dfd3..a45a23d 100644
+--- a/modules/audio_coding/neteq/packet_buffer.h
++++ b/modules/audio_coding/neteq/packet_buffer.h
+@@ -110,6 +110,13 @@ class PacketBuffer {
+   // redundant packets.
+   virtual size_t NumPacketsInBuffer() const;
+ 
++  // Free slots: the limit minus the packets held, 0 when full.
++  size_t FreeSlots() const {
++    return buffer_.size() < max_number_of_packets_
++               ? max_number_of_packets_ - buffer_.size()
++               : 0;
++  }
++
+   // Returns the number of samples in the buffer, including samples carried in
+   // duplicate and redundant packets.
+   virtual size_t NumSamplesInBuffer(size_t last_decoded_length) const;

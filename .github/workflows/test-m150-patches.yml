@@ -112,6 +112,30 @@ jobs:
           set -euo pipefail
           bash ctrl/m150/fetch-opus-dnn-weights.sh "$WORKDIR/src/third_party/opus/src"
 
+      # Opus deep redundancy: the recovery core is compiled on its own against the pinned libopus
+      # (built with DRED here, and once without as the reference) and run with AddressSanitizer and
+      # UndefinedBehaviorSanitizer; the encoder without DRED requested, and a decoder on streams with
+      # and without redundancy, must match the build without DRED byte for byte. One config is enough
+      # (the code does not depend on the transport variant).
+      - name: Opus DRED recovery core (host test, sanitizers)
+        if: matrix.config == 'strict'
+        env:
+          GH_TOKEN: ${{ github.token }}  # weights mirror fallback
+        run: |
+          set -euo pipefail
+          # The vendored tree (vendor-opus.sh) has no CMake build files, so the test uses
+          # its own checkout of the pinned release, verified against the same pin.
+          PIN=22244de5a79bd1d6d623c32e72bf1954b56235be  # same pin as vendor-opus.sh (v1.6.1)
+          rm -rf "$RUNNER_TEMP/opus-ref"
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch v1.6.1 \
+            https://github.com/xiph/opus.git "$RUNNER_TEMP/opus-ref"
+          GOT=$(git -C "$RUNNER_TEMP/opus-ref" rev-parse HEAD)
+          [ "$GOT" = "$PIN" ] || { echo "::error::opus tag resolves to $GOT, expected $PIN"; exit 1; }
+          bash ctrl/m150/fetch-opus-dnn-weights.sh "$RUNNER_TEMP/opus-ref"
+          JOBS=$(nproc) bash ctrl/m150/tests/opus-dred/run-host-tests.sh \
+            ctrl/m150/patches/P25-opus-dred-send.patch \
+            "$RUNNER_TEMP/opus-ref" "$RUNNER_TEMP/dred-host"
+
       - name: Add the Q-Audion unit tests (T6 tuning, T11 strict negatives; not part of the shipped series)
         run: |
           set -euo pipefail

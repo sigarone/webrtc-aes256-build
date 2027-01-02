@@ -337,5 +337,57 @@ TEST(QaudionTuning, BuildInfoFollowsTheDtlsPqcRequirement) {
   EXPECT_NE(qaudion::BuildInfo().find(" pqc_required=0"), std::string::npos);
 }
 
+// Opus deep redundancy (P25): the setters, the range check, the generation
+// bump and the counters.
+TEST(QaudionTuning, OpusDredIsOffByDefaultAndTheReceiveSideOn) {
+  EXPECT_EQ(qaudion::OpusDredDuration(), 0);
+  EXPECT_TRUE(qaudion::OpusDredReceive());
+}
+
+TEST(QaudionTuning, OpusDredDurationTakesZeroToOneHundredAndBumpsOnlyOnAChange) {
+  const int saved = qaudion::OpusDredDuration();
+  qaudion::SetOpusDredDuration(0);
+  const uint32_t g0 = qaudion::TuningGeneration();
+  qaudion::SetOpusDredDuration(100);
+  EXPECT_EQ(qaudion::OpusDredDuration(), 100);
+  EXPECT_EQ(qaudion::TuningGeneration(), g0 + 1);
+  qaudion::SetOpusDredDuration(100);
+  EXPECT_EQ(qaudion::TuningGeneration(), g0 + 1);
+  qaudion::SetOpusDredDuration(101);
+  qaudion::SetOpusDredDuration(-1);
+  EXPECT_EQ(qaudion::OpusDredDuration(), 100);
+  EXPECT_EQ(qaudion::TuningGeneration(), g0 + 1);
+  qaudion::SetOpusDredDuration(saved);
+}
+
+TEST(QaudionTuning, OpusDredCountersAddUpAndAppearInTheStatsLine) {
+  const qaudion::OpusDredTxTotals tx0 = qaudion::OpusDredTx();
+  const qaudion::OpusDredRxTotals rx0 = qaudion::OpusDredRx();
+  qaudion::NoteOpusDredTx(true, 70);
+  qaudion::NoteOpusDredTx(false, 0);
+  qaudion::OpusDredRxTotals d;
+  d.gaps = 1;
+  d.missing_frames = 3;
+  d.frames_offered = 3;
+  d.frames_played = 2;
+  d.frames_late = 1;
+  d.ms_played = 120;
+  qaudion::AddOpusDredRx(d);
+  const qaudion::OpusDredTxTotals tx1 = qaudion::OpusDredTx();
+  const qaudion::OpusDredRxTotals rx1 = qaudion::OpusDredRx();
+  EXPECT_EQ(tx1.packets, tx0.packets + 2);
+  EXPECT_EQ(tx1.packets_with_redundancy, tx0.packets_with_redundancy + 1);
+  EXPECT_EQ(tx1.redundancy_bytes, tx0.redundancy_bytes + 70);
+  EXPECT_EQ(rx1.missing_frames, rx0.missing_frames + 3);
+  EXPECT_EQ(rx1.frames_late, rx0.frames_late + 1);
+  EXPECT_EQ(rx1.ms_played, rx0.ms_played + 120);
+  const std::string line = qaudion::OpusDredStats();
+  EXPECT_NE(line.find("tx_packets=" + std::to_string(tx1.packets)),
+            std::string::npos);
+  EXPECT_NE(line.find(" rx_late=" + std::to_string(rx1.frames_late)),
+            std::string::npos);
+  EXPECT_EQ(line.find('\n'), std::string::npos);
+}
+
 }  // namespace
 }  // namespace webrtc

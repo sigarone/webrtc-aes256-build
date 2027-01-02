@@ -1,0 +1,83 @@
+libopus: compile the deep redundancy (DRED) encoder and decoder, off until asked.
+
+Adds to the opus target the eight DRED sources of xiph/opus v1.6.1
+(lpcnet_sources.mk, DRED_SOURCES) and the ENABLE_DRED define, on the same
+builds that already carry deep PLC and OSCE (arm64 and x64). The encoder writes
+redundancy only after OPUS_SET_DRED_DURATION is set, so a caller that never
+sets it produces the packets it produced before. The decoder side (opus_dred_*,
+opus_decoder_dred_decode) is only used by the code of the next patches.
+
+The redundancy networks are called through the same compute_linear dispatch as
+the deep PLC and OSCE networks (nnet.c, dnn/arm/arm_dnn_map.c on arm64,
+dnn/x86/x86_dnn_map.c on x64), so the existing NEON, dot-product (SDOT) and
+AVX2 kernels apply to them; DRED has no kernel files of its own. The weight
+files dred_rdovae_{enc,dec,stats}_data.c come from the pinned model tarball
+(m150/fetch-opus-dnn-weights.sh).
+
+The dot-product kernels (dnn/arm/nnet_dotprod.c, the opus_dotprod source set)
+are now built at the optimisation level of the opus target (-O3, release
+builds) instead of the platform default. That file holds the int8 matrix
+kernels of every network, so it is where the time is spent.
+
+The redundancy format of libopus 1.6.1 is the experimental one of
+draft-ietf-mlcodec-opus-dred (packet extension id 126, payload 'D' followed by
+version byte 12).
+
+Applies in third_party, after P4c and P4a.
+
+diff --git a/opus/BUILD.gn b/opus/BUILD.gn
+index f86937d..f013343 100644
+--- a/opus/BUILD.gn
++++ b/opus/BUILD.gn
+@@ -175,6 +175,17 @@ config("opus_private_config") {
+       "ENABLE_OSCE",
+       "DISABLE_BBWENET",
+       "DISABLE_DEBUG_FLOAT",
++
++      # Deep redundancy (DRED, RDO-VAE): encoder side (extension in the
++      # padding of a packet) and decoder side (opus_dred_parse / _process /
++      # opus_decoder_dred_decode). Compiled in, but the encoder only writes it
++      # after OPUS_SET_DRED_DURATION is set, so a build that never sets it
++      # produces the same packets as before. The networks run through the same
++      # compute_linear dispatch as deep PLC (dnn/arm/arm_dnn_map.c on arm64,
++      # dnn/x86/x86_dnn_map.c on x64), so the dot-product and AVX2 kernels
++      # apply to them. The format is the experimental one of
++      # draft-ietf-mlcodec-opus-dred (extension id 126, version byte 12).
++      "ENABLE_DRED",
+     ]
+   }
+ }
+@@ -285,6 +296,14 @@ if (current_cpu == "arm64") {
+     ]
+ 
+     cflags = [ "-march=armv8.2-a+dotprod" ]
++
++    # P24: same optimisation level as the opus target below (-O3), not the
++    # platform default. This file holds the int8 kernels of every network
++    # (deep PLC, OSCE and now the redundancy networks), so it is the hot spot.
++    if (!is_debug) {
++      configs -= [ "//build/config/compiler:default_optimization" ]
++      configs += [ "//build/config/compiler:optimize_speed" ]
++    }
+   }
+ }
+ 
+@@ -592,6 +611,18 @@ static_library("opus") {
+       "src/dnn/nndsp.c",
+       "src/dnn/lace_data.c",
+       "src/dnn/nolace_data.c",
++
++      # DRED: xiph/opus's own DRED_SOURCES (lpcnet_sources.mk, v1.6.1). The
++      # weight files dred_rdovae_{enc,dec,stats}_data.c come from the pinned
++      # model tarball (m150/fetch-opus-dnn-weights.sh), like the other weights.
++      "src/dnn/dred_coding.c",
++      "src/dnn/dred_decoder.c",
++      "src/dnn/dred_encoder.c",
++      "src/dnn/dred_rdovae_dec.c",
++      "src/dnn/dred_rdovae_dec_data.c",
++      "src/dnn/dred_rdovae_enc.c",
++      "src/dnn/dred_rdovae_enc_data.c",
++      "src/dnn/dred_rdovae_stats_data.c",
+     ]
+   }
+ 

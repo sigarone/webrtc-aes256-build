@@ -1,0 +1,1344 @@
+Opus: deep redundancy (DRED), send side and the recovery core. Off by default.
+
+New process-wide settings, in rtc_base/qaudion_tuning.h next to the loss-policy
+setter of P19:
+
+  qaudion::SetOpusDredDuration(int units_10ms)   0 (default) = off, 1..100
+  qaudion::OpusDredDuration()
+  qaudion::SetOpusDredReceive(bool)              default on (see the next patch)
+  qaudion::OpusDredStats()                       one line of key=value tokens
+
+and their bindings:
+
+  Java  PeerConnectionFactory.setOpusDredDuration(int), setOpusDredReceive(boolean),
+        getOpusDredStats()
+  ObjC  +[RTCPeerConnectionFactory setOpusDredDuration:], setOpusDredReceive:,
+        opusDredStats
+
+With the duration at 0 the encoder makes exactly the calls and produces exactly
+the packets it did before this patch. While it is above 0 (picked up on the
+next encoded frame, also mid-call, and reversible) the encoder
+
+  1. sets the library's redundancy duration to it (units of 10 ms, at most one
+     second),
+  2. keeps the in-band FEC (LBRR) off, whatever the SDP asked for: the two are
+     never sent together,
+  3. fixes the packet loss hint at 10 %, whatever the loss policy or the
+     reports say: the hint is what gives the redundancy its share of the
+     packet.
+
+Packet size, packet time and bitrate are not touched. With constant bitrate the
+redundancy takes bytes of the packet that the speech coding would otherwise
+have used (about 17 to 31 % of a 240 byte packet at 32 kbit/s, 60 ms).
+
+Counters (process-wide): packets encoded while on, packets that carry
+redundancy, bytes of padding that hold it. Each encoder also logs one line when
+it is destroyed ("opus-dred tx ..."), and the first encoder or decoder of the
+process logs what the library can do and which CPU kernels its networks run on
+("opus-dred-init dred_compiled=.. lib=.. arch=.. kernel=.."; same arch numbering
+and names as the opus-enc line). OpusDredStats() carries the same fields.
+
+New files modules/audio_coding/codecs/opus/opus_dred_recovery.{h,cc} and
+modules/audio_coding/neteq/recovered_frame_budget.h depend on
+libopus and the C++ standard library only (so they are compiled and tested
+without this source tree, see m150/tests/opus-dred): OpusDredProbe tells
+whether a packet carries redundancy of the pinned format (extension id 126,
+payload 'D' then 12), and OpusDredRecovery is the receive-side core used by the
+next patch (at most 16 frames per packet whatever the packet time; a timestamp
+that jumps back by more than the redundancy reaches starts the stream anew).
+recovered_frame_budget.h is the rule for how many recovered frames may be put
+into a packet buffer (see the next patch).
+
+Applies in the webrtc source directory, after P24.
+
+diff --git a/modules/audio_coding/BUILD.gn b/modules/audio_coding/BUILD.gn
+index 8a45432..6341ccc 100644
+--- a/modules/audio_coding/BUILD.gn
++++ b/modules/audio_coding/BUILD.gn
+@@ -344,6 +344,8 @@ rtc_library("webrtc_opus_wrapper") {
+   }
+   poisonous = [ "audio_codecs" ]
+   sources = [
++    "codecs/opus/opus_dred_recovery.cc",
++    "codecs/opus/opus_dred_recovery.h",
+     "codecs/opus/opus_inst.h",
+     "codecs/opus/opus_interface.cc",
+     "codecs/opus/opus_interface.h",
+@@ -505,6 +507,7 @@ rtc_library("neteq") {
+     "neteq/packet_arrival_history.h",
+     "neteq/packet_buffer.cc",
+     "neteq/packet_buffer.h",
++    "neteq/recovered_frame_budget.h",
+     "neteq/preemptive_expand.cc",
+     "neteq/preemptive_expand.h",
+     "neteq/random_vector.cc",
+diff --git a/modules/audio_coding/codecs/opus/audio_encoder_opus.cc b/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
+index 969d717..dfac72b 100644
+--- a/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
++++ b/modules/audio_coding/codecs/opus/audio_encoder_opus.cc
+@@ -38,6 +38,7 @@
+ #include "modules/audio_coding/audio_network_adaptor/controller_manager.h"
+ #include "modules/audio_coding/audio_network_adaptor/include/audio_network_adaptor.h"
+ #include "modules/audio_coding/codecs/opus/audio_coder_opus_common.h"
++#include "modules/audio_coding/codecs/opus/opus_dred_recovery.h"
+ #include "modules/audio_coding/codecs/opus/opus_interface.h"
+ #include "rtc_base/buffer.h"
+ #include "rtc_base/checks.h"
+@@ -107,7 +108,20 @@ constexpr float kMaxPacketLossFraction = 0.2f;
+ // P19: while the loss-protection policy "sw3" is on (the default) there is no
+ // floor at all: the hint is 0 on a clean call and 3 on a lossy one, decided by
+ // qaudion::LossPolicySw3 (see OnReceivedUplinkPacketLossFraction()).
++// Deep redundancy (P25): the duration wanted from libopus, in units of 10 ms;
++// 0 when the setting is off or the library has no DRED. While it is above 0 the
++// loss hint is fixed at 10 %, whatever the policy or the reports say: the hint
++// is what sets the redundancy's share of the packet, and the in-band FEC that
++// a hint above 0 would switch on is held off separately (ApplyDred()).
++constexpr float kDredLossHint = 0.10f;
++int QaudionDredWanted() {
++  return WebRtcOpus_DredCompiled() ? qaudion::OpusDredDuration() : 0;
++}
++
+ float QaudionMinLossFraction() {
++  if (QaudionDredWanted() > 0) {
++    return kDredLossHint;
++  }
+   if (qaudion::OpusLossPolicySw3()) {
+     return 0.0f;
+   }
+@@ -489,10 +503,43 @@ AudioEncoderOpusImpl::~AudioEncoderOpusImpl() {
+                       << " lbrr_silk=" << qaudion_tx_lbrr_[0]
+                       << " lbrr_hybrid=" << qaudion_tx_lbrr_[1]
+                       << " lbrr_celt=" << qaudion_tx_lbrr_[2];
++  if (qaudion_dred_ever_) {
++    RTC_LOG(LS_WARNING) << "opus-dred tx units=" << qaudion_dred_units_
++                        << " packets=" << qaudion_dred_packets_
++                        << " with_redundancy=" << qaudion_dred_with_
++                        << " redundancy_bytes=" << qaudion_dred_bytes_;
++  }
+   RTC_CHECK_EQ(0, WebRtcOpus_EncoderFree(inst_));
+ }
+ 
++void AudioEncoderOpusImpl::ApplyInbandFec() {
++  // Redundancy and in-band FEC are never sent together.
++  if (config_.fec_enabled && qaudion_dred_units_ == 0) {
++    RTC_CHECK_EQ(0, WebRtcOpus_EnableFec(inst_));
++  } else {
++    RTC_CHECK_EQ(0, WebRtcOpus_DisableFec(inst_));
++  }
++}
++
++void AudioEncoderOpusImpl::ApplyDred() {
++  const int wanted = QaudionDredWanted();
++  if (wanted == qaudion_dred_units_) {
++    return;
++  }
++  qaudion_dred_units_ = wanted;
++  RTC_CHECK_EQ(0, WebRtcOpus_SetDredDuration(inst_, wanted));
++  if (wanted > 0) {
++    qaudion_dred_ever_ = true;
++  }
++  ApplyInbandFec();
++  RTC_LOG(LS_WARNING) << "opus-dred tx_set units=" << wanted
++                      << " fec=" << (config_.fec_enabled && wanted == 0 ? 1 : 0);
++}
++
+ float AudioEncoderOpusImpl::QaudionTargetLossFraction() const {
++  if (QaudionDredWanted() > 0) {
++    return kDredLossHint;
++  }
+   return qaudion::OpusLossPolicySw3()
+              ? qaudion_sw3_->Hint() / 100.0f
+              : packet_loss_fraction_smoother_->GetAverage();
+@@ -527,12 +574,8 @@ void AudioEncoderOpusImpl::Reset() {
+ }
+ 
+ bool AudioEncoderOpusImpl::SetFec(bool enable) {
+-  if (enable) {
+-    RTC_CHECK_EQ(0, WebRtcOpus_EnableFec(inst_));
+-  } else {
+-    RTC_CHECK_EQ(0, WebRtcOpus_DisableFec(inst_));
+-  }
+   config_.fec_enabled = enable;
++  ApplyInbandFec();
+   return true;
+ }
+ 
+@@ -708,6 +751,9 @@ AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
+       RTC_CHECK_EQ(0, WebRtcOpus_SetMaxPlaybackRate(
+                           inst_, qaudion_max_playback_rate_hz_));
+     }
++    // Deep redundancy on or off (and with it the in-band FEC switch), before
++    // the loss hint below is re-applied: the hint depends on it.
++    ApplyDred();
+     // Re-applies the (possibly new) floor on top of the last real loss
+     // estimate: the smoothed RTCP loss when this encoder is driven by
+     // OnReceivedUplinkPacketLossFraction (0 before the first report, so the
+@@ -759,6 +805,20 @@ AudioEncoder::EncodedInfo AudioEncoderOpusImpl::EncodeImpl(
+     if (WebRtcOpus_PacketHasLbrr(packet, info.encoded_bytes) == 1) {
+       ++qaudion_tx_lbrr_[mode];
+     }
++    if (qaudion_dred_units_ > 0) {
++      if (!qaudion_dred_probe_) {
++        qaudion_dred_probe_ = std::make_unique<OpusDredProbe>();
++      }
++      const int redundancy_bytes =
++          qaudion_dred_probe_->RedundancyBytes(packet, info.encoded_bytes);
++      const bool with = redundancy_bytes > 0;
++      ++qaudion_dred_packets_;
++      if (with) {
++        ++qaudion_dred_with_;
++        qaudion_dred_bytes_ += static_cast<uint64_t>(redundancy_bytes);
++      }
++      qaudion::NoteOpusDredTx(with, with ? redundancy_bytes : 0);
++    }
+   }
+ 
+   // Q-Audion (P13): field confirmation that an app limit on the coded band
+@@ -860,6 +920,10 @@ bool AudioEncoderOpusImpl::RecreateEncoderInstance() {
+   // frame, never a lost update.
+   qaudion_tuning_gen_ = qaudion::TuningGeneration();
+   const int qaudion_complexity = qaudion::OpusEncoderComplexity();
++  // A new libopus encoder starts without redundancy: bring it to the current
++  // setting (no call at all while the feature is off).
++  qaudion_dred_units_ = 0;
++  ApplyDred();
+   // P13: the max playback rate goes in here, after the generation read and
+   // not where upstream sets it, for the same reason as the complexity below.
+   qaudion_max_playback_rate_hz_ =
+diff --git a/modules/audio_coding/codecs/opus/audio_encoder_opus.h b/modules/audio_coding/codecs/opus/audio_encoder_opus.h
+index c9a5764..7d1f70b 100644
+--- a/modules/audio_coding/codecs/opus/audio_encoder_opus.h
++++ b/modules/audio_coding/codecs/opus/audio_encoder_opus.h
+@@ -38,6 +38,8 @@ namespace qaudion {
+ class LossPolicySw3;  // rtc_base/qaudion_tuning.h, used in the .cc only.
+ }  // namespace qaudion
+ 
++class OpusDredProbe;  // opus_dred_recovery.h, used in the .cc only.
++
+ class AudioEncoderOpusImpl final : public AudioEncoder {
+  public:
+   // Returns empty if the current bitrate falls within the hysteresis window,
+@@ -171,6 +173,12 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
+   // RTCP loss (the floor is applied by SetProjectedPacketLossRate).
+   float QaudionTargetLossFraction() const;
+ 
++  // Opus deep redundancy (see qaudion::SetOpusDredDuration): brings the
++  // library's redundancy duration and the in-band FEC switch in line with the
++  // process-wide setting. Same threading as qaudion_tuning_gen_.
++  void ApplyDred();
++  void ApplyInbandFec();
++
+   const Environment env_;
+   AudioEncoderOpusConfig config_;
+   const int payload_type_;
+@@ -207,6 +215,15 @@ class AudioEncoderOpusImpl final : public AudioEncoder {
+   // bookkeeping of the "tx_bw" log line. Same threading as qaudion_tuning_gen_:
+   // only RecreateEncoderInstance() and EncodeImpl() touch them.
+   int qaudion_max_playback_rate_hz_ = 0;
++  // Deep redundancy: the duration (units of 10 ms) last handed to libopus, and
++  // this encoder's own counts for its summary line (written only when the
++  // feature was on at some point).
++  int qaudion_dred_units_ = 0;
++  bool qaudion_dred_ever_ = false;
++  uint64_t qaudion_dred_packets_ = 0;
++  uint64_t qaudion_dred_with_ = 0;
++  uint64_t qaudion_dred_bytes_ = 0;
++  std::unique_ptr<OpusDredProbe> qaudion_dred_probe_;
+   int qaudion_last_tx_config_ = -1;
+   int qaudion_tx_log_budget_ = 16;
+   std::vector<int16_t> input_buffer_;
+diff --git a/modules/audio_coding/codecs/opus/opus_dred_recovery.cc b/modules/audio_coding/codecs/opus/opus_dred_recovery.cc
+new file mode 100644
+index 0000000..2c4f533
+--- /dev/null
++++ b/modules/audio_coding/codecs/opus/opus_dred_recovery.cc
+@@ -0,0 +1,359 @@
++/*
++ *  Copyright (c) 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may
++ *  be found in the AUTHORS file in the root of the source tree.
++ */
++
++#include "modules/audio_coding/codecs/opus/opus_dred_recovery.h"
++#include "modules/audio_coding/neteq/recovered_frame_budget.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "third_party/opus/src/include/opus.h"
++
++namespace webrtc {
++
++namespace {
++
++// Recovered frames remembered to tell "late" from "replaced by a real
++// frame". More than a second of 60 ms frames; older ones are decided by then.
++constexpr size_t kMaxRecent = 64;
++
++}  // namespace
++
++// Without ENABLE_DRED the library still exports the functions and reports a
++// zero-sized state.
++bool OpusDredCompiledIn() {
++  return opus_dred_get_size() > 0;
++}
++
++// ---------------------------------------------------------------------------
++// OpusDredProbe
++
++struct OpusDredProbe::Impl {
++  OpusDREDDecoder* decoder = nullptr;
++  OpusDRED* state = nullptr;
++  ~Impl() {
++    if (state) {
++      opus_dred_free(state);
++    }
++    if (decoder) {
++      opus_dred_decoder_destroy(decoder);
++    }
++  }
++};
++
++OpusDredProbe::OpusDredProbe() = default;
++OpusDredProbe::~OpusDredProbe() = default;
++
++int OpusDredProbe::ReachSamples(const uint8_t* data,
++                                size_t size,
++                                int sample_rate_hz) {
++  if (!data || size == 0 || size > 0x7fffffff || !OpusDredCompiledIn() ||
++      sample_rate_hz <= 0) {
++    return -1;
++  }
++  if (!Init()) {
++    return -1;
++  }
++  int dred_end = 0;
++  const int available = opus_dred_parse(
++      impl_->decoder, impl_->state, data, static_cast<opus_int32>(size),
++      sample_rate_hz, sample_rate_hz, &dred_end, 1);
++  return available < 0 ? -1 : available;
++}
++
++bool OpusDredProbe::Init() {
++  if (impl_) {
++    return true;
++  }
++  auto impl = std::make_unique<Impl>();
++  int error = OPUS_OK;
++  impl->decoder = opus_dred_decoder_create(&error);
++  if (!impl->decoder || error != OPUS_OK) {
++    return false;
++  }
++  impl->state = opus_dred_alloc(&error);
++  if (!impl->state) {
++    return false;
++  }
++  impl_ = std::move(impl);
++  return true;
++}
++
++int OpusDredProbe::RedundancyBytes(const uint8_t* data, size_t size) {
++  if (!data || size == 0 || size > 0x7fffffff || !OpusDredCompiledIn()) {
++    return -1;
++  }
++  if (!Init()) {
++    return -1;
++  }
++  // Asking for one sample keeps the parse to the first redundancy frames: it
++  // only has to find out whether the extension is there.
++  int dred_end = 0;
++  const int available =
++      opus_dred_parse(impl_->decoder, impl_->state, data,
++                      static_cast<opus_int32>(size), 1, 48000, &dred_end, 1);
++  if (available < 0) {
++    return -1;
++  }
++  if (available == 0) {
++    return 0;
++  }
++  const unsigned char* frames[48];
++  opus_int16 sizes[48];
++  int payload_offset = 0;
++  const int nb_frames =
++      opus_packet_parse(data, static_cast<opus_int32>(size), nullptr, frames,
++                        sizes, &payload_offset);
++  if (nb_frames < 0) {
++    return -1;
++  }
++  int frame_bytes = 0;
++  for (int i = 0; i < nb_frames; ++i) {
++    frame_bytes += sizes[i];
++  }
++  const int padding = static_cast<int>(size) - payload_offset - frame_bytes;
++  return padding > 0 ? padding : 0;
++}
++
++// ---------------------------------------------------------------------------
++// OpusDredRecovery
++
++OpusDredRecovery::Parsed::Parsed(OpusDREDDecoder* decoder, OpusDRED* state)
++    : decoder_(decoder), state_(state) {}
++
++OpusDredRecovery::Parsed::~Parsed() {
++  opus_dred_free(state_);
++}
++
++OpusDredRecovery::OpusDredRecovery(int sample_rate_hz)
++    : sample_rate_hz_(sample_rate_hz) {}
++
++OpusDredRecovery::~OpusDredRecovery() {
++  if (dred_decoder_) {
++    opus_dred_decoder_destroy(dred_decoder_);
++  }
++}
++
++void OpusDredRecovery::Reset() {
++  have_position_ = false;
++  next_timestamp_ = 0;
++  recent_.clear();
++}
++
++bool OpusDredRecovery::EnsureDecoder() {
++  if (dred_decoder_) {
++    return true;
++  }
++  if (decoder_failed_ || !OpusDredCompiledIn()) {
++    return false;
++  }
++  int error = OPUS_OK;
++  dred_decoder_ = opus_dred_decoder_create(&error);
++  if (!dred_decoder_ || error != OPUS_OK) {
++    dred_decoder_ = nullptr;
++    decoder_failed_ = true;
++    ++counters_.errors;
++    return false;
++  }
++  return true;
++}
++
++OpusDredRecovery::Result OpusDredRecovery::OnPacket(const uint8_t* data,
++                                                     size_t size,
++                                                     uint32_t timestamp,
++                                                     int duration_samples) {
++  Result result;
++  if (duration_samples <= 0 || !data || size == 0 || size > 0x7fffffff) {
++    return result;
++  }
++  const uint32_t end = timestamp + static_cast<uint32_t>(duration_samples);
++  if (!have_position_) {
++    have_position_ = true;
++    next_timestamp_ = end;
++    return result;
++  }
++  const int32_t diff = static_cast<int32_t>(timestamp - next_timestamp_);
++  if (diff < 0) {
++    if (-static_cast<int64_t>(diff) * 1000 >
++        static_cast<int64_t>(kMaxRequestMs) * sample_rate_hz_) {
++      // Further back than the redundancy can reach: not a reordered packet
++      // but a stream that starts again (new source, new timestamp base).
++      // Start over from this packet; it has no gap in front of it.
++      recent_.clear();
++      next_timestamp_ = end;
++      return result;
++    }
++    // Older than the newest packet: reordered, duplicate or overlapping. No
++    // gap; a recovered frame of the same time is now redundant.
++    NoteCovered(timestamp);
++    if (static_cast<int32_t>(end - next_timestamp_) > 0) {
++      next_timestamp_ = end;
++    }
++    return result;
++  }
++  const uint32_t first_missing = next_timestamp_;
++  next_timestamp_ = end;
++  if (diff == 0) {
++    return result;
++  }
++
++  // Frames are missing before this packet.
++  if (static_cast<int64_t>(diff) * 1000 >
++      static_cast<int64_t>(kMaxGapMs) * sample_rate_hz_) {
++    return result;
++  }
++  ++counters_.gaps;
++  if (diff % duration_samples != 0) {
++    // Not a whole number of frames (the packet time changed, or the sender
++    // skipped time). The position of the lost frames is unknown: conceal.
++    return result;
++  }
++  const int missing = diff / duration_samples;
++  result.missing_frames = missing;
++  counters_.missing_frames += static_cast<uint64_t>(missing);
++  if (!EnsureDecoder()) {
++    return result;
++  }
++  OpusDRED* state = opus_dred_alloc(nullptr);
++  if (!state) {
++    ++counters_.errors;
++    return result;
++  }
++  // Two frames more than the gap: a request of exactly the gap length can
++  // come back with less coverage than the gap needs.
++  const int64_t wanted =
++      (static_cast<int64_t>(missing) + 2) * duration_samples;
++  const int64_t cap =
++      static_cast<int64_t>(sample_rate_hz_) * kMaxRequestMs / 1000;
++  const int max_samples = static_cast<int>(std::min(wanted, cap));
++  int dred_end = 0;
++  const int available = opus_dred_parse(
++      dred_decoder_, state, data, static_cast<opus_int32>(size), max_samples,
++      sample_rate_hz_, &dred_end, /*defer_processing=*/1);
++  if (available <= 0) {
++    opus_dred_free(state);
++    if (available < 0) {
++      ++counters_.errors;
++    }
++    return result;
++  }
++  result.available_samples = available;
++  ++counters_.carriers;
++
++  for (int j = 0; j < missing; ++j) {
++    const int64_t offset =
++        static_cast<int64_t>(diff) - static_cast<int64_t>(j) * duration_samples;
++    if (offset > available) {
++      continue;  // older than the redundancy reaches: left to concealment
++    }
++    Frame frame;
++    frame.timestamp =
++        first_missing + static_cast<uint32_t>(j) * static_cast<uint32_t>(duration_samples);
++    frame.offset_samples = static_cast<int>(offset);
++    frame.fate = std::make_shared<Fate>();
++    result.frames.push_back(std::move(frame));
++  }
++  if (result.frames.size() > kRecoveredFramesMaxPerPacket) {
++    // A peer with short packets could make hundreds of frames out of one
++    // second: keep the newest ones (see OpusDredFramesToKeep).
++    result.frames.erase(result.frames.begin(),
++                        result.frames.end() - kRecoveredFramesMaxPerPacket);
++  }
++  if (result.frames.empty()) {
++    opus_dred_free(state);
++    return result;
++  }
++  result.parsed = std::make_shared<Parsed>(dred_decoder_, state);
++  counters_.frames_offered += result.frames.size();
++  for (const Frame& frame : result.frames) {
++    recent_.emplace_back(frame.timestamp, frame.fate);
++  }
++  while (recent_.size() > kMaxRecent) {
++    recent_.pop_front();
++  }
++  return result;
++}
++
++OpusDredRxCounters OpusDredRecovery::TakeDelta() {
++  OpusDredRxCounters d;
++  d.gaps = counters_.gaps - reported_.gaps;
++  d.missing_frames = counters_.missing_frames - reported_.missing_frames;
++  d.carriers = counters_.carriers - reported_.carriers;
++  d.frames_offered = counters_.frames_offered - reported_.frames_offered;
++  d.frames_played = counters_.frames_played - reported_.frames_played;
++  d.frames_late = counters_.frames_late - reported_.frames_late;
++  d.frames_superseded = counters_.frames_superseded - reported_.frames_superseded;
++  d.samples_played = counters_.samples_played - reported_.samples_played;
++  d.errors = counters_.errors - reported_.errors;
++  reported_ = counters_;
++  return d;
++}
++
++void OpusDredRecovery::NoteCovered(uint32_t timestamp) {
++  for (auto& entry : recent_) {
++    if (entry.first != timestamp) {
++      continue;
++    }
++    int expected = Fate::kPending;
++    if (entry.second->state.compare_exchange_strong(expected,
++                                                    Fate::kSuperseded)) {
++      ++counters_.frames_superseded;
++    }
++  }
++}
++
++int OpusDredRecovery::Decode(OpusDecoder* decoder,
++                             Parsed* parsed,
++                             const std::shared_ptr<Fate>& fate,
++                             int offset_samples,
++                             int16_t* pcm,
++                             int frame_size) {
++  if (!decoder || !parsed || !pcm || frame_size <= 0) {
++    return -1;
++  }
++  if (!parsed->processed_) {
++    if (parsed->process_failed_) {
++      return -1;
++    }
++    if (opus_dred_process(parsed->decoder_, parsed->state_, parsed->state_) !=
++        OPUS_OK) {
++      parsed->process_failed_ = true;
++      ++counters_.errors;
++      return -1;
++    }
++    parsed->processed_ = true;
++  }
++  const int samples = opus_decoder_dred_decode(
++      decoder, parsed->state_, offset_samples, pcm, frame_size);
++  if (samples <= 0) {
++    ++counters_.errors;
++    return -1;
++  }
++  if (fate) {
++    int expected = Fate::kPending;
++    fate->state.compare_exchange_strong(expected, Fate::kPlayed);
++  }
++  ++counters_.frames_played;
++  counters_.samples_played += static_cast<uint64_t>(samples);
++  return samples;
++}
++
++void OpusDredRecovery::OnFrameDestroyed(const std::shared_ptr<Fate>& fate) {
++  if (fate && fate->state.load() == Fate::kPending) {
++    fate->state.store(Fate::kLate);
++    ++counters_.frames_late;
++  }
++}
++
++}  // namespace webrtc
+diff --git a/modules/audio_coding/codecs/opus/opus_dred_recovery.h b/modules/audio_coding/codecs/opus/opus_dred_recovery.h
+new file mode 100644
+index 0000000..dd2bf61
+--- /dev/null
++++ b/modules/audio_coding/codecs/opus/opus_dred_recovery.h
+@@ -0,0 +1,208 @@
++/*
++ *  Copyright (c) 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may
++ *  be found in the AUTHORS file in the root of the source tree.
++ */
++
++#ifndef MODULES_AUDIO_CODING_CODECS_OPUS_OPUS_DRED_RECOVERY_H_
++#define MODULES_AUDIO_CODING_CODECS_OPUS_OPUS_DRED_RECOVERY_H_
++
++// Receive-side recovery of lost Opus frames from the deep redundancy (DRED)
++// that later packets carry, and a probe that tells whether a packet carries
++// it. The code depends on libopus and the C++ standard library only, so that
++// it can be compiled and tested without a WebRTC checkout (see
++// m150/tests/opus-dred).
++//
++// Format. libopus 1.6.1 writes the redundancy as a packet extension with id
++// 126 whose payload starts with the two bytes 'D' and 12 (a pre-standard
++// draft). The library ignores any other version, so a packet with an unknown
++// version decodes normally and carries no recoverable frames here.
++//
++// Usage on the receive path, all calls from one thread (NetEq's):
++//   1. For every primary packet in arrival order call OnPacket(). It notices
++//      a gap (frames that never arrived before this packet) and, only then,
++//      reads the redundancy of the packet. The result lists the missing
++//      frames that the redundancy covers, oldest first.
++//   2. Each listed frame is decoded later, in time order, with Decode() on
++//      the same OpusDecoder that decodes the primary packets: the decoder is
++//      one serial stream, so a recovered frame must be decoded before the
++//      frame that follows it.
++//   3. NoteCovered() tells the recovery that a real (or in-band FEC) frame
++//      for a timestamp exists, so a recovered frame that is later dropped is
++//      not counted as late.
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <vector>
++
++#include "third_party/opus/src/include/opus.h"
++
++namespace webrtc {
++
++// The redundancy format version this code implements. Pinned on purpose: a
++// different version is left to concealment, never parsed.
++inline constexpr int kOpusDredFormatVersion = 12;
++inline constexpr int kOpusDredExtensionId = 126;
++
++// True when libopus was built with DRED (the library then has a non-empty
++// OpusDRED state). False for a build without it: every function below then
++// reports "nothing recoverable" and never fails.
++bool OpusDredCompiledIn();
++
++// Tells whether a packet carries redundancy, for counters on the send side.
++// Not thread safe; one instance per encoder.
++class OpusDredProbe {
++ public:
++  OpusDredProbe();
++  ~OpusDredProbe();
++  OpusDredProbe(const OpusDredProbe&) = delete;
++  OpusDredProbe& operator=(const OpusDredProbe&) = delete;
++
++  // Returns the padding bytes of the packet (where the redundancy lives, with
++  // its framing) when the packet carries redundancy of the pinned version,
++  // 0 when it does not, -1 for a packet that cannot be parsed or when the
++  // library has no DRED.
++  int RedundancyBytes(const uint8_t* data, size_t size);
++
++  // How far back, in samples at `sample_rate_hz`, the redundancy of the packet
++  // reaches before its own start (a parse of the full one second the library
++  // can hold), 0 when there is none, -1 on error. A lost frame that lies
++  // `offset` samples before the packet can be recovered exactly when
++  // offset <= the value returned here.
++  int ReachSamples(const uint8_t* data, size_t size, int sample_rate_hz);
++
++ private:
++  struct Impl;
++  bool Init();
++  std::unique_ptr<Impl> impl_;
++};
++
++struct OpusDredRxCounters {
++  uint64_t gaps = 0;              // packets that followed missing frames
++  uint64_t missing_frames = 0;    // frames missing in those gaps
++  uint64_t carriers = 0;          // gap packets that carried redundancy
++  uint64_t frames_offered = 0;    // missing frames the redundancy covers
++  uint64_t frames_played = 0;     // recovered frames that were decoded
++  uint64_t frames_late = 0;       // recovered frames dropped undecoded
++  uint64_t frames_superseded = 0; // replaced by a real or FEC frame
++  uint64_t samples_played = 0;    // per channel, at the decoder rate
++  uint64_t errors = 0;            // parse/decode failures
++};
++
++class OpusDredRecovery {
++ public:
++  // State of one recovered frame shared between the recovery and the frame
++  // object that the jitter buffer holds.
++  struct Fate {
++    enum : int { kPending = 0, kPlayed = 1, kSuperseded = 2, kLate = 3 };
++    std::atomic<int> state{kPending};
++  };
++
++  // The parsed redundancy of one packet, shared by all frames taken from it.
++  // The neural decoding of the redundancy runs once, when the first frame is
++  // decoded, so a packet whose frames are all dropped costs nothing.
++  class Parsed {
++   public:
++    Parsed(OpusDREDDecoder* decoder, OpusDRED* state);
++    ~Parsed();
++    Parsed(const Parsed&) = delete;
++    Parsed& operator=(const Parsed&) = delete;
++
++   private:
++    friend class OpusDredRecovery;
++    OpusDREDDecoder* const decoder_;
++    OpusDRED* const state_;
++    bool processed_ = false;
++    bool process_failed_ = false;
++  };
++
++  struct Frame {
++    uint32_t timestamp = 0;   // start of the missing frame
++    int offset_samples = 0;   // distance from that start to the packet start
++    std::shared_ptr<Fate> fate;
++  };
++
++  struct Result {
++    int missing_frames = 0;    // frames missing before this packet
++    int available_samples = 0; // redundancy found in this packet
++    std::shared_ptr<Parsed> parsed;
++    std::vector<Frame> frames;  // oldest first, only the covered ones
++  };
++
++  // `sample_rate_hz` is the rate of the decoder that decodes the frames;
++  // timestamps and durations are in samples of that rate.
++  explicit OpusDredRecovery(int sample_rate_hz);
++  ~OpusDredRecovery();
++  OpusDredRecovery(const OpusDredRecovery&) = delete;
++  OpusDredRecovery& operator=(const OpusDredRecovery&) = delete;
++
++  // Forgets the stream position (decoder reset, new stream).
++  void Reset();
++
++  // A primary packet arrived: `timestamp` is its start, `duration_samples`
++  // its length. Returns the recoverable frames when frames are missing
++  // before it. A packet older than the newest one seen is a reordered or
++  // duplicate packet: it creates no gap and supersedes a recovered frame of
++  // the same time, if there is one.
++  Result OnPacket(const uint8_t* data,
++                  size_t size,
++                  uint32_t timestamp,
++                  int duration_samples);
++
++  // A real or in-band FEC frame starting at `timestamp` exists.
++  void NoteCovered(uint32_t timestamp);
++
++  // Decodes one recovered frame of `frame_size` samples per channel into
++  // `pcm` with `decoder`, at the position `offset_samples` before the start
++  // of the packet that carried the redundancy. Returns the samples per
++  // channel, or a negative value on failure (the caller conceals). Marks the
++  // frame as played on success.
++  int Decode(OpusDecoder* decoder,
++             Parsed* parsed,
++             const std::shared_ptr<Fate>& fate,
++             int offset_samples,
++             int16_t* pcm,
++             int frame_size);
++
++  // A recovered frame object is being destroyed. Counts it as late when it
++  // was neither decoded nor replaced by a real frame.
++  void OnFrameDestroyed(const std::shared_ptr<Fate>& fate);
++
++  const OpusDredRxCounters& counters() const { return counters_; }
++
++  // The counters' change since the previous call (or since creation), for
++  // callers that fold them into process-wide totals.
++  OpusDredRxCounters TakeDelta();
++
++  // Limits, exposed for tests. The recovery never asks for more than this
++  // much redundancy: the encoder writes at most one second.
++  static constexpr int kMaxRequestMs = 1000;
++  // A jump of more than this is a discontinuity of the stream (restart, clock
++  // jump), not loss: no recovery is tried and the gap is not counted.
++  static constexpr int kMaxGapMs = 10000;
++
++ private:
++  bool EnsureDecoder();
++
++  const int sample_rate_hz_;
++  OpusDREDDecoder* dred_decoder_ = nullptr;
++  bool decoder_failed_ = false;
++  bool have_position_ = false;
++  uint32_t next_timestamp_ = 0;  // end of the newest primary packet seen
++  // Recovered frames that are not decided yet, to tell "late" from
++  // "replaced". Bounded.
++  std::deque<std::pair<uint32_t, std::shared_ptr<Fate>>> recent_;
++  OpusDredRxCounters counters_;
++  OpusDredRxCounters reported_;
++};
++
++}  // namespace webrtc
++
++#endif  // MODULES_AUDIO_CODING_CODECS_OPUS_OPUS_DRED_RECOVERY_H_
+diff --git a/modules/audio_coding/codecs/opus/opus_interface.cc b/modules/audio_coding/codecs/opus/opus_interface.cc
+index 4b3ff70..1be9149 100644
+--- a/modules/audio_coding/codecs/opus/opus_interface.cc
++++ b/modules/audio_coding/codecs/opus/opus_interface.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "modules/audio_coding/codecs/opus/opus_interface.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstdlib>
+ 
+@@ -131,6 +132,8 @@ int16_t WebRtcOpus_EncoderCreate(OpusEncInst** inst,
+                       << " kernel="
+                       << WebRtcOpus_CpuArchName(WebRtcOpus_CpuArch());
+ 
++  WebRtcOpus_ReportDredBuildInfo();
++
+   *inst = state;
+   return 0;
+ }
+@@ -453,6 +456,7 @@ int16_t WebRtcOpus_DecoderCreate(OpusDecInst** inst,
+       state->in_dtx_mode = 0;
+       state->last_packet_num_channels = channels;
+       ApplyQaudionDecoderComplexity(state);
++      WebRtcOpus_ReportDredBuildInfo();
+       *inst = state;
+       return 0;
+     }
+@@ -548,6 +552,40 @@ const char* WebRtcOpus_LibraryVersion(void) {
+   return opus_get_version_string();
+ }
+ 
++int WebRtcOpus_DredCompiled(void) {
++  // Without ENABLE_DRED the library still exports the function and reports a
++  // zero-sized state.
++  static const int compiled = opus_dred_get_size() > 0 ? 1 : 0;
++  return compiled;
++}
++
++int16_t WebRtcOpus_SetDredDuration(OpusEncInst* inst, int units_10ms) {
++  if (!inst || !inst->encoder || !WebRtcOpus_DredCompiled() ||
++      units_10ms < 0 || units_10ms > 100) {
++    return -1;
++  }
++  return opus_encoder_ctl(inst->encoder, OPUS_SET_DRED_DURATION(units_10ms));
++}
++
++void WebRtcOpus_ReportDredBuildInfo(void) {
++  // Once per process, next to the "Q-AUDION opus-enc / opus-dec" lines: what
++  // this binary can do and which CPU kernels the redundancy networks run on
++  // (they go through the same run-time selection as the deep-PLC networks).
++  // Numbers and fixed strings only.
++  static std::atomic<bool> reported{false};
++  if (reported.exchange(true)) {
++    return;
++  }
++  const int arch = WebRtcOpus_CpuArch();
++  const char* kernel = WebRtcOpus_CpuArchName(arch);
++  const char* library = WebRtcOpus_LibraryVersion();
++  webrtc::qaudion::SetOpusDredBuildInfo(WebRtcOpus_DredCompiled() == 1, arch, kernel,
++                                library);
++  RTC_LOG(LS_WARNING) << "opus-dred-init dred_compiled="
++                      << WebRtcOpus_DredCompiled() << " lib=" << library
++                      << " arch=" << arch << " kernel=" << kernel;
++}
++
+ int WebRtcOpus_CpuArch(void) {
+ #if defined(QAUDION_OPUS_HAS_ARCH_QUERY)
+   // The CPU does not change while the process runs; libopus' own query reads
+diff --git a/modules/audio_coding/codecs/opus/opus_interface.h b/modules/audio_coding/codecs/opus/opus_interface.h
+index 58e4818..4ca88e7 100644
+--- a/modules/audio_coding/codecs/opus/opus_interface.h
++++ b/modules/audio_coding/codecs/opus/opus_interface.h
+@@ -463,6 +463,21 @@ const char* WebRtcOpus_LibraryVersion(void);
+ int WebRtcOpus_CpuArch(void);
+ const char* WebRtcOpus_CpuArchName(int arch);
+ 
++/****************************************************************************
++ * WebRtcOpus_DredCompiled() / WebRtcOpus_SetDredDuration(...)
++ *
++ * Deep redundancy (DRED). WebRtcOpus_DredCompiled() is 1 when the libopus
++ * this binary links was built with it (the M150 arm64 and x64 builds are).
++ * WebRtcOpus_SetDredDuration() sets how much history the encoder adds to each
++ * packet, in units of 10 ms (0 = none, the library default; at most 100).
++ * Returns 0 on success, -1 on a null instance or when DRED is not compiled in.
++ * The first encoder or decoder created logs one "opus-dred-init" line and
++ * records the same facts for qaudion::OpusDredStats().
++ */
++int WebRtcOpus_DredCompiled(void);
++int16_t WebRtcOpus_SetDredDuration(OpusEncInst* inst, int units_10ms);
++void WebRtcOpus_ReportDredBuildInfo(void);
++
+ /****************************************************************************
+  * WebRtcOpus_Decode(...)
+  *
+diff --git a/modules/audio_coding/neteq/recovered_frame_budget.h b/modules/audio_coding/neteq/recovered_frame_budget.h
+new file mode 100644
+index 0000000..00256d3
+--- /dev/null
++++ b/modules/audio_coding/neteq/recovered_frame_budget.h
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (c) 2027 The WebRTC project authors. All Rights Reserved.
++ *
++ *  Use of this source code is governed by a BSD-style license
++ *  that can be found in the LICENSE file in the root of the source
++ *  tree. An additional intellectual property rights grant can be found
++ *  in the file PATENTS.  All contributing project authors may be found in
++ *  the AUTHORS file in the root of the source tree.
++ */
++
++#ifndef MODULES_AUDIO_CODING_NETEQ_RECOVERED_FRAME_BUDGET_H_
++#define MODULES_AUDIO_CODING_NETEQ_RECOVERED_FRAME_BUDGET_H_
++
++#include <cstddef>
++
++namespace webrtc {
++
++// Frames a decoder re-creates for time that was lost (from redundancy carried
++// by a later packet) go into the packet buffer after the packet that carried
++// them. A packet buffer that is full is flushed by the next insertion, real
++// packets included, so these frames must never be what fills it.
++
++// How many of the recovered frames of one packet may be put into the jitter
++// buffer. `candidates` frames (oldest first) are playable; `free_slots` is the
++// space left in the packet buffer after the packet's own frames went in;
++// `reserve` slots stay free for real packets that arrive next; `max_frames`
++// bounds one packet whatever the packet time of the peer is. The newest
++// frames are the ones kept (the caller drops the oldest of the candidates):
++// they end where the real audio of the packet begins, so the audio that is
++// still concealed lies before them, as it would without the redundancy, and
++// they are the ones the redundancy codes best. Never more than the free slots
++// minus the reserve, so that recovered frames can never make the packet
++// buffer overflow (an overflow flushes the real packets too).
++constexpr size_t RecoveredFramesToKeep(size_t candidates,
++                                      size_t free_slots,
++                                      size_t reserve,
++                                      size_t max_frames) {
++  const size_t room = free_slots > reserve ? free_slots - reserve : 0;
++  size_t keep = candidates < room ? candidates : room;
++  return keep < max_frames ? keep : max_frames;
++}
++
++// Most recovered frames one packet may offer, whatever its packet time.
++constexpr size_t kRecoveredFramesMaxPerPacket = 16;
++// Packet buffer slots kept free for real packets when frames are inserted.
++constexpr size_t kRecoveredFramesReserveSlots = 2;
++
++// A real packet (or an in-band FEC frame) that meets a full packet buffer must
++// not cause a flush that would not have happened without the recovered frames:
++// it evicts the oldest recovered frame (codec level 2 or more) of the buffer
++// instead and is inserted. Returns false when the buffer holds none, and the
++// caller then flushes exactly as it always did. `level_of` gives the codec
++// level of an element. O(size of the buffer), no allocation. The buffer is
++// ordered by time, so the first match is the oldest.
++template <typename List, typename LevelOf>
++bool EvictOldestRecoveredFrame(List& buffer, LevelOf level_of) {
++  for (auto it = buffer.begin(); it != buffer.end(); ++it) {
++    if (level_of(*it) >= 2) {
++      buffer.erase(it);  // the frame's destructor counts it as late
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace webrtc
++
++#endif  // MODULES_AUDIO_CODING_NETEQ_RECOVERED_FRAME_BUDGET_H_
+diff --git a/rtc_base/qaudion_tuning.cc b/rtc_base/qaudion_tuning.cc
+index 39301a2..e94e642 100644
+--- a/rtc_base/qaudion_tuning.cc
++++ b/rtc_base/qaudion_tuning.cc
+@@ -35,6 +35,17 @@ std::atomic<bool> g_strict_frame_protection{false};
+ std::array<std::atomic<uint64_t>, 4> g_strict_drops{};
+ std::atomic<uint32_t> g_generation{0};
+ 
++std::atomic<int> g_dred_duration{0};
++std::atomic<bool> g_dred_receive{true};
++std::atomic<uint64_t> g_dred_tx_packets{0};
++std::atomic<uint64_t> g_dred_tx_with{0};
++std::atomic<uint64_t> g_dred_tx_bytes{0};
++std::array<std::atomic<uint64_t>, 9> g_dred_rx{};
++std::atomic<bool> g_dred_compiled{false};
++std::atomic<int> g_dred_arch{-1};
++std::atomic<const char*> g_dred_kernel{"unknown"};
++std::atomic<const char*> g_dred_library{"unknown"};
++
+ void Bump() {
+   g_generation.fetch_add(1, std::memory_order_release);
+ }
+@@ -117,6 +128,114 @@ bool OpusLossPolicySw3() {
+   return g_loss_policy_sw3.load(std::memory_order_acquire);
+ }
+ 
++void SetOpusDredDuration(int units_10ms) {
++  if (units_10ms < 0 || units_10ms > 100) {
++    return;
++  }
++  if (g_dred_duration.exchange(units_10ms, std::memory_order_acq_rel) !=
++      units_10ms) {
++    Bump();
++  }
++}
++
++int OpusDredDuration() {
++  return g_dred_duration.load(std::memory_order_acquire);
++}
++
++void SetOpusDredReceive(bool enabled) {
++  g_dred_receive.store(enabled, std::memory_order_release);
++}
++
++bool OpusDredReceive() {
++  return g_dred_receive.load(std::memory_order_acquire);
++}
++
++void NoteOpusDredTx(bool with_redundancy, uint64_t redundancy_bytes) {
++  g_dred_tx_packets.fetch_add(1, std::memory_order_relaxed);
++  if (with_redundancy) {
++    g_dred_tx_with.fetch_add(1, std::memory_order_relaxed);
++    g_dred_tx_bytes.fetch_add(redundancy_bytes, std::memory_order_relaxed);
++  }
++}
++
++void AddOpusDredRx(const OpusDredRxTotals& d) {
++  const uint64_t v[9] = {d.gaps,          d.missing_frames,
++                         d.carriers,      d.frames_offered,
++                         d.frames_played, d.frames_late,
++                         d.frames_superseded, d.ms_played,
++                         d.errors};
++  for (size_t i = 0; i < 9; ++i) {
++    if (v[i] != 0) {
++      g_dred_rx[i].fetch_add(v[i], std::memory_order_relaxed);
++    }
++  }
++}
++
++OpusDredTxTotals OpusDredTx() {
++  OpusDredTxTotals c;
++  c.packets = g_dred_tx_packets.load(std::memory_order_relaxed);
++  c.packets_with_redundancy = g_dred_tx_with.load(std::memory_order_relaxed);
++  c.redundancy_bytes = g_dred_tx_bytes.load(std::memory_order_relaxed);
++  return c;
++}
++
++OpusDredRxTotals OpusDredRx() {
++  OpusDredRxTotals c;
++  uint64_t v[9];
++  for (size_t i = 0; i < 9; ++i) {
++    v[i] = g_dred_rx[i].load(std::memory_order_relaxed);
++  }
++  c.gaps = v[0];
++  c.missing_frames = v[1];
++  c.carriers = v[2];
++  c.frames_offered = v[3];
++  c.frames_played = v[4];
++  c.frames_late = v[5];
++  c.frames_superseded = v[6];
++  c.ms_played = v[7];
++  c.errors = v[8];
++  return c;
++}
++
++void SetOpusDredBuildInfo(bool compiled,
++                          int arch,
++                          const char* kernel,
++                          const char* library) {
++  g_dred_compiled.store(compiled, std::memory_order_release);
++  g_dred_arch.store(arch, std::memory_order_release);
++  g_dred_kernel.store(kernel ? kernel : "unknown", std::memory_order_release);
++  g_dred_library.store(library ? library : "unknown",
++                       std::memory_order_release);
++}
++
++std::string OpusDredStats() {
++  const OpusDredTxTotals tx = OpusDredTx();
++  const OpusDredRxTotals rx = OpusDredRx();
++  std::string s = "dred_compiled=";
++  s += g_dred_compiled.load(std::memory_order_acquire) ? "1" : "0";
++  s += " lib=";
++  s += g_dred_library.load(std::memory_order_acquire);
++  s += " arch=" + std::to_string(g_dred_arch.load(std::memory_order_acquire));
++  s += " kernel=";
++  s += g_dred_kernel.load(std::memory_order_acquire);
++  s += " tx_units=" + std::to_string(OpusDredDuration());
++  s += " rx_enabled=";
++  s += OpusDredReceive() ? "1" : "0";
++  s += " tx_packets=" + std::to_string(tx.packets);
++  s += " tx_with=" + std::to_string(tx.packets_with_redundancy);
++  s += " tx_bytes=" + std::to_string(tx.redundancy_bytes);
++  s += " rx_gaps=" + std::to_string(rx.gaps);
++  s += " rx_missing=" + std::to_string(rx.missing_frames);
++  s += " rx_carriers=" + std::to_string(rx.carriers);
++  s += " rx_offered=" + std::to_string(rx.frames_offered);
++  s += " rx_played=" + std::to_string(rx.frames_played);
++  s += " rx_late=" + std::to_string(rx.frames_late);
++  s += " rx_superseded=" + std::to_string(rx.frames_superseded);
++  s += " rx_ms_played=" + std::to_string(rx.ms_played);
++  s += " rx_errors=" + std::to_string(rx.errors);
++  return s;
++}
++
+ void SetStrictFrameProtection(bool enabled) {
+   if (g_strict_frame_protection.exchange(enabled, std::memory_order_acq_rel) !=
+       enabled) {
+diff --git a/rtc_base/qaudion_tuning.h b/rtc_base/qaudion_tuning.h
+index be822fd..d4bfcb7 100644
+--- a/rtc_base/qaudion_tuning.h
++++ b/rtc_base/qaudion_tuning.h
+@@ -216,6 +216,66 @@ int TransportLevel();
+ void DisableMagicBytesBypass();
+ bool MagicBytesBypassAllowed();
+ 
++// ---------------------------------------------------------------------------
++// Opus deep redundancy (DRED). Off by default: a build that never calls
++// SetOpusDredDuration() sends the packets it always sent.
++//
++// SetOpusDredDuration(units): how much history of the audio each packet
++// carries in a compact extension, in units of 10 ms (1..100, so at most one
++// second; 0 = off, the default; other values are ignored). While it is above 0
++// the encoder (1) sets the library's redundancy duration to it, (2) turns the
++// in-band FEC (LBRR) off, because the two are never sent together, and (3)
++// fixes the packet loss hint at 10 %, which is what gives the redundancy its
++// share of the packet. Packet size, ptime and bitrate are not touched: with CBR
++// the redundancy takes bytes of the packet that the speech coding would
++// otherwise have used. Clearable, mid-call changes are picked up on the next
++// encoded frame; bumps TuningGeneration() only when the stored value changes.
++void SetOpusDredDuration(int units_10ms);
++int OpusDredDuration();
++
++// Receive side. On by default; it costs nothing on a stream without loss or
++// without redundancy. Off: packets are treated exactly as before.
++void SetOpusDredReceive(bool enabled);
++bool OpusDredReceive();
++
++// Process-wide counters (all calls, all streams, since process start).
++struct OpusDredTxTotals {
++  uint64_t packets = 0;                  // packets encoded while DRED was on
++  uint64_t packets_with_redundancy = 0;  // of those, carrying redundancy
++  uint64_t redundancy_bytes = 0;         // padding bytes that hold it
++};
++struct OpusDredRxTotals {
++  uint64_t gaps = 0;               // packets that followed missing frames
++  uint64_t missing_frames = 0;     // frames missing in those gaps
++  uint64_t carriers = 0;           // gap packets that carried redundancy
++  uint64_t frames_offered = 0;     // missing frames the redundancy covered
++  uint64_t frames_played = 0;      // recovered frames that were decoded
++  uint64_t frames_late = 0;        // recovered frames dropped undecoded
++  uint64_t frames_superseded = 0;  // replaced by a real or in-band FEC frame
++  uint64_t ms_played = 0;          // audio played from redundancy, in ms
++  uint64_t errors = 0;             // parse or decode failures
++};
++void NoteOpusDredTx(bool with_redundancy, uint64_t redundancy_bytes);
++void AddOpusDredRx(const OpusDredRxTotals& delta);
++OpusDredTxTotals OpusDredTx();
++OpusDredRxTotals OpusDredRx();
++
++// What the library this binary links can do, set once by the codec wrapper:
++// whether DRED is compiled in, the CPU kernel family its networks run on (same
++// numbering and names as the "opus-enc" line: arm64 0 c, 1 edsp, 2 media,
++// 3 neon, 4 dotprod; x64 0 c, 1 sse, 2 sse2, 3 sse4.1, 4 avx2) and the
++// library version. `kernel` must be a string with static lifetime.
++void SetOpusDredBuildInfo(bool compiled, int arch, const char* kernel,
++                          const char* library);
++
++// One line of plain key=value tokens, for the apps' log:
++//   dred_compiled=1 lib=libopus 1.6.1 arch=4 kernel=dotprod tx_units=100
++//   rx_enabled=1 tx_packets=.. tx_with=.. tx_bytes=.. rx_gaps=.. rx_missing=..
++//   rx_carriers=.. rx_offered=.. rx_played=.. rx_late=.. rx_superseded=..
++//   rx_ms_played=.. rx_errors=..
++// Numbers and fixed strings only.
++std::string OpusDredStats();
++
+ // ---------------------------------------------------------------------------
+ // Bumped once for every setter call above that actually changed a stored
+ // value (a call that is out of range, or that repeats the current value, or
+diff --git a/sdk/android/api/org/webrtc/PeerConnectionFactory.java b/sdk/android/api/org/webrtc/PeerConnectionFactory.java
+index fcc463f..1de32f0 100644
+--- a/sdk/android/api/org/webrtc/PeerConnectionFactory.java
++++ b/sdk/android/api/org/webrtc/PeerConnectionFactory.java
+@@ -735,6 +735,37 @@ public class PeerConnectionFactory {
+     nativeSetQaudionOpusLossPolicySw3(enabled);
+   }
+ 
++  /**
++   * Opus deep redundancy, send side. {@code units10ms} is how much history each packet carries, in
++   * units of 10 ms: 1..100 (at most one second); 0, the default, is off; other values are ignored.
++   * While above 0 the encoder turns in-band FEC off (the two are never sent together) and fixes the
++   * packet loss hint at 10 %; packet size, packet time and bitrate are unchanged (with constant
++   * bitrate the redundancy takes bytes the speech coding would have used). Takes effect on the
++   * next encoded frame, also mid-call, and can be switched off again. A receiver that does not know
++   * the format ignores it.
++   */
++  public static void setOpusDredDuration(int units10ms) {
++    nativeSetOpusDredDuration(units10ms);
++  }
++
++  /**
++   * Opus deep redundancy, receive side: recover lost audio from the redundancy of later packets.
++   * On by default; it does nothing on a stream without loss or without redundancy. Off restores
++   * the previous behaviour.
++   */
++  public static void setOpusDredReceive(boolean enabled) {
++    nativeSetOpusDredReceive(enabled);
++  }
++
++  /**
++   * One line of key=value tokens with the redundancy counters of the whole process (packets sent
++   * with redundancy, frames recovered, played, late, superseded) and the CPU kernel the redundancy
++   * networks run on. Numbers and fixed strings only. See qaudion_tuning.h (OpusDredStats).
++   */
++  public static String getOpusDredStats() {
++    return nativeGetOpusDredStats();
++  }
++
+   /** Same as setQaudionRequireDtlsPqc(true). Kept for one release. */
+   public static void setQaudionRequireDtlsPqc() {
+     setQaudionRequireDtlsPqc(true);
+@@ -768,6 +799,9 @@ public class PeerConnectionFactory {
+   private static native void nativeSetQaudionRequireDtlsPqcValue(boolean required);
+   private static native void nativeSetQaudionStrictFrameProtection(boolean enabled);
+   private static native void nativeSetQaudionOpusLossPolicySw3(boolean enabled);
++  private static native void nativeSetOpusDredDuration(int units10ms);
++  private static native void nativeSetOpusDredReceive(boolean enabled);
++  private static native String nativeGetOpusDredStats();
+   private static native void nativeRaiseQaudionTransportLevel(int level);
+   private static native void nativeSetQaudionDisableMagicBytesBypass();
+   private static native String nativeGetQaudionBuildInfo();
+diff --git a/sdk/android/src/jni/pc/peer_connection_factory.cc b/sdk/android/src/jni/pc/peer_connection_factory.cc
+index e224d76..1a6a73f 100644
+--- a/sdk/android/src/jni/pc/peer_connection_factory.cc
++++ b/sdk/android/src/jni/pc/peer_connection_factory.cc
+@@ -270,6 +270,21 @@ static void JNI_PeerConnectionFactory_SetQaudionOpusLossPolicySw3(
+   qaudion::SetOpusLossPolicySw3(enabled);
+ }
+ 
++static void JNI_PeerConnectionFactory_SetOpusDredDuration(JNIEnv* jni,
++                                                          jint units_10ms) {
++  qaudion::SetOpusDredDuration(static_cast<int>(units_10ms));
++}
++
++static void JNI_PeerConnectionFactory_SetOpusDredReceive(JNIEnv* jni,
++                                                         jboolean enabled) {
++  qaudion::SetOpusDredReceive(enabled);
++}
++
++static jni_zero::ScopedJavaLocalRef<jstring>
++JNI_PeerConnectionFactory_GetOpusDredStats(JNIEnv* jni) {
++  return NativeToJavaString(jni, qaudion::OpusDredStats());
++}
++
+ static void JNI_PeerConnectionFactory_SetQaudionStrictFrameProtection(
+     JNIEnv* jni,
+     jboolean enabled) {
+diff --git a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h
+index b7447f8..222174d 100644
+--- a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h
++++ b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h
+@@ -204,6 +204,28 @@ RTC_OBJC_EXPORT
+  */
+ + (void)setQaudionOpusLossPolicySw3:(BOOL)enabled;
+ 
++/**
++ * Opus deep redundancy, send side. `units10ms` is how much history each packet carries, in units
++ * of 10 ms: 1..100 (at most one second); 0, the default, is off; other values are ignored. While
++ * above 0 the encoder turns in-band FEC off (the two are never sent together) and fixes the packet
++ * loss hint at 10 %; packet size, packet time and bitrate are unchanged. Takes effect on the next
++ * encoded frame, also mid-call, and can be switched off again. A receiver that does not know the
++ * format ignores it.
++ */
+++ (void)setOpusDredDuration:(NSInteger)units10ms;
++
++/**
++ * Opus deep redundancy, receive side: recover lost audio from the redundancy of later packets. On
++ * by default; it does nothing on a stream without loss or without redundancy.
++ */
+++ (void)setOpusDredReceive:(BOOL)enabled;
++
++/**
++ * One line of key=value tokens with the redundancy counters of the whole process and the CPU
++ * kernel the redundancy networks run on. Numbers and fixed strings only.
++ */
+++ (NSString *)opusDredStats;
++
+ /** Same as setQaudionRequireDtlsPqc:YES. Kept for one release. */
+ + (void)setQaudionRequireDtlsPqc;
+ 
+diff --git a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm
+index b031f81..dd802e8 100644
+--- a/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm
++++ b/sdk/objc/api/peerconnection/RTCPeerConnectionFactory.mm
+@@ -591,6 +591,22 @@ static int QaudionClampNSInteger(NSInteger value, NSInteger lo, NSInteger hi) {
+   webrtc::qaudion::SetOpusLossPolicySw3(enabled != NO);
+ }
+ 
+++ (void)setOpusDredDuration:(NSInteger)units10ms {
++  // Out of the range of int is out of the range 0..100 as well: ignored.
++  if (units10ms < 0 || units10ms > 100) {
++    return;
++  }
++  webrtc::qaudion::SetOpusDredDuration(static_cast<int>(units10ms));
++}
++
+++ (void)setOpusDredReceive:(BOOL)enabled {
++  webrtc::qaudion::SetOpusDredReceive(enabled != NO);
++}
++
+++ (NSString *)opusDredStats {
++  return [NSString stringForStdString:webrtc::qaudion::OpusDredStats()];
++}
++
+ + (void)setQaudionStrictFrameProtection:(BOOL)enabled {
+   webrtc::qaudion::SetStrictFrameProtection(enabled != NO);
+ }
