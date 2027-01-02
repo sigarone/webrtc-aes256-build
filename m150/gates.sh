@@ -1,5 +1,5 @@
 #!/bin/sh
-# gates.sh - binary gates G1-G12 for the M150 builds (Android, iOS, Windows; plan
+# gates.sh - binary gates G1-G13 for the M150 builds (Android, iOS, Windows; plan
 # webrtc-plan.md v2 §2.5). Stops at the FIRST failing gate (fail closed,
 # same convention as ci/assert-no-key-strings.sh: an inconclusive check is a
 # failure, never a pass-by-default).
@@ -491,6 +491,132 @@ else
 fi
 echo "::endgroup::"
 gate_ok G8
+
+# ---------------------------------------------------------------------------
+# G13 (P27) - the stand-alone Opus codec is in the artifact: the Java classes
+# StandaloneOpus, StandaloneOpusEncoder, StandaloneOpusDecoder and
+# StandaloneOpusException are in classes.jar, each with its native method names,
+# and the .so exports exactly the 19 JNI entry points (3 + 6 + 10) of the three
+# native classes. iOS: the framework's public headers declare RTCStandaloneOpus,
+# RTCStandaloneOpusEncoder and RTCStandaloneOpusDecoder, and every Mach-O slice
+# carries the classes and their core selectors. The codec's own C symbols stay
+# unexported (G5 is unchanged and still the gate for that). Windows: the
+# codec has no binding there, nothing to check.
+# ---------------------------------------------------------------------------
+echo "::group::G13: stand-alone Opus codec present"
+if [ "$PLATFORM" = windows ]; then
+  echo "G13: skipped on windows (no JNI/Objective-C binding; G14 checks the C++ codec there)"
+elif [ "$PLATFORM" = android ]; then
+  CJ13="$AAR_SCAN/classes.jar"
+  [ -f "$CJ13" ] || gate_fail "G13 (no classes.jar in AAR)"
+  LIST13=$(unzip -l "$CJ13" | awk '{print $4}')
+  for c in StandaloneOpus StandaloneOpusEncoder StandaloneOpusDecoder StandaloneOpusException; do
+    printf '%s\n' "$LIST13" | grep -qx "org/webrtc/$c.class" || gate_fail "G13 (org/webrtc/$c.class not in classes.jar)"
+  done
+  unzip -p "$CJ13" org/webrtc/StandaloneOpusEncoder.class | grep -a -q -F 'nativeEncode' || gate_fail "G13 (StandaloneOpusEncoder.class lacks nativeEncode)"
+  unzip -p "$CJ13" org/webrtc/StandaloneOpusDecoder.class | grep -a -q -F 'nativeDecodeRecovered' || gate_fail "G13 (StandaloneOpusDecoder.class lacks nativeDecodeRecovered)"
+  unzip -p "$CJ13" org/webrtc/StandaloneOpus.class | grep -a -q -F 'nativeBuildInfo' || gate_fail "G13 (StandaloneOpus.class lacks nativeBuildInfo)"
+  N13=0
+  for f in $BINARIES; do
+    for m in Create Encode SetCtl GetCtl Reset Destroy; do
+      grep -a -q -F "Java_org_webrtc_StandaloneOpusEncoder_native$m" "$f" || gate_fail "G13 (no Java_org_webrtc_StandaloneOpusEncoder_native$m export in $f)"
+      N13=$((N13 + 1))
+    done
+    for m in Create Decode Offer Recoverable DecodeRecovered ClearRedundancy SetCtl GetCtl Reset Destroy; do
+      grep -a -q -F "Java_org_webrtc_StandaloneOpusDecoder_native$m" "$f" || gate_fail "G13 (no Java_org_webrtc_StandaloneOpusDecoder_native$m export in $f)"
+      N13=$((N13 + 1))
+    done
+    for m in Version BuildInfo Flags; do
+      grep -a -q -F "Java_org_webrtc_StandaloneOpus_native$m" "$f" || gate_fail "G13 (no Java_org_webrtc_StandaloneOpus_native$m export in $f)"
+      N13=$((N13 + 1))
+    done
+  done
+  echo "G13: $N13 stand-alone codec JNI exports found (19 per binary)"
+else
+  HDR13=$(find "$ARTIFACT" -path '*/Headers/*' -name '*.h' -exec grep -l 'RTCStandaloneOpusDecoder' {} + 2>/dev/null | head -1)
+  [ -n "$HDR13" ] || gate_fail "G13 (no public header under Headers/ declares RTCStandaloneOpusDecoder in $ARTIFACT)"
+  for c in RTCStandaloneOpus RTCStandaloneOpusEncoder RTCStandaloneOpusDecoder; do
+    grep -q -F "$c" "$HDR13" || gate_fail "G13 ($HDR13 does not declare $c)"
+  done
+  for sel in 'encode:' 'offerRedundancy:' 'decodeRecovered:' 'concealPcm:' 'initWithSampleRate:'; do
+    grep -q -F "$sel" "$HDR13" || gate_fail "G13 ($HDR13 does not declare $sel)"
+  done
+  for f in $BINARIES; do
+    for n in RTCStandaloneOpusEncoder RTCStandaloneOpusDecoder 'offerRedundancy:length:' 'decodeRecovered:frameSize:pcm:' 'encode:frameSize:out:maxBytes:'; do
+      grep -a -q -F "$n" "$f" 2>/dev/null || gate_fail "G13 ($n not found in Mach-O slice $f)"
+    done
+  done
+  echo "G13: RTCStandaloneOpus classes declared in $HDR13 and present in every slice"
+fi
+echo "::endgroup::"
+gate_ok G13
+
+# ---------------------------------------------------------------------------
+# G14 - Windows: deep redundancy and the stand-alone codec are in the library,
+# and what an embedder needs to reach them is in the shipped headers.
+# The Android/iOS gates (G11, G13) have their own checks; on Windows there is no
+# JNI or Objective-C binding, the embedder is C++ and links webrtc.lib.
+#   (a) the redundancy networks are compiled in: the layer names of the encoder
+#       and the decoder network (read LIVE from the checked-out dnn_dir, the
+#       same way G11 reads the OSCE names) and the statistics tables are in
+#       webrtc.lib; so are the decoder-side library entry points;
+#   (b) the stand-alone codec: opus_standalone.h is in the staged headers and
+#       declares the class, and its MSVC-mangled symbols are defined in
+#       webrtc.lib (the library target that holds them is not a dependency of
+#       the `webrtc` target, the workflow builds it and merges it in: if that
+#       step is lost, this gate fails instead of the release shipping a header
+#       without a body);
+#   (c) the engine's own redundancy API (P25/P26, the tuning header under rtc_base/):
+#       declared in the shipped header and defined in webrtc.lib;
+#   (d) codec symbol policy unchanged: no /EXPORT: directive names a stand-alone
+#       codec symbol (G5 keeps covering the codec-internal opus_*/silk_*/celt_*).
+# Other platforms: nothing to check here.
+# ---------------------------------------------------------------------------
+echo "::group::G14: windows deep redundancy + stand-alone codec present"
+if [ "$PLATFORM" != windows ]; then
+  echo "G14: windows only"
+else
+  for wf in dred_rdovae_enc_data.c dred_rdovae_dec_data.c dred_rdovae_stats_data.c; do
+    [ -f "$DNN_DIR/$wf" ] || gate_fail "G14 (dnn_dir has no $wf: $DNN_DIR)"
+  done
+  ENC_NAME=$(grep -m1 -oE '^[[:space:]]*\{"enc_[A-Za-z0-9_]*_bias"' "$DNN_DIR/dred_rdovae_enc_data.c" | grep -oE 'enc_[A-Za-z0-9_]*_bias')
+  DEC_NAME=$(grep -m1 -oE '^[[:space:]]*\{"dec_[A-Za-z0-9_]*_bias"' "$DNN_DIR/dred_rdovae_dec_data.c" | grep -oE 'dec_[A-Za-z0-9_]*_bias')
+  STAT_NAME=$(grep -m1 -oE '^const opus_uint8 dred_[A-Za-z0-9_]+' "$DNN_DIR/dred_rdovae_stats_data.c" | awk '{print $3}')
+  [ -n "$ENC_NAME" ] && [ -n "$DEC_NAME" ] && [ -n "$STAT_NAME" ] || gate_fail "G14 (could not extract the redundancy weight names from $DNN_DIR - source layout changed?)"
+  echo "expected redundancy weight names: $ENC_NAME / $DEC_NAME / $STAT_NAME"
+  any_hit "$ENC_NAME" || gate_fail "G14 (redundancy encoder weight '$ENC_NAME' not in webrtc.lib - DRED not compiled in)"
+  any_hit "$DEC_NAME" || gate_fail "G14 (redundancy decoder weight '$DEC_NAME' not in webrtc.lib - DRED not compiled in)"
+  any_hit "$STAT_NAME" || gate_fail "G14 (redundancy statistics table '$STAT_NAME' not in webrtc.lib - DRED not compiled in)"
+  for sym in opus_dred_parse opus_dred_process opus_decoder_dred_decode; do
+    any_hit "$sym" || gate_fail "G14 (library entry point $sym not in webrtc.lib)"
+  done
+
+  SH="$ARTIFACT/include/modules/audio_coding/codecs/opus/opus_standalone.h"
+  [ -f "$SH" ] || gate_fail "G14 (modules/audio_coding/codecs/opus/opus_standalone.h missing from the staged headers)"
+  for decl in 'class OpusStandalone' OpusStandaloneBuildInfo OfferRedundancy DecodeRecovered RecoverableFrames kOpusStandaloneRequireRedundancy; do
+    grep -q -F "$decl" "$SH" || gate_fail "G14 (opus_standalone.h does not declare $decl)"
+  done
+  for sym in 'Create@OpusStandalone@webrtc@@' 'Encode@OpusStandalone@webrtc@@' 'Decode@OpusStandalone@webrtc@@' \
+             'OfferRedundancy@OpusStandalone@webrtc@@' 'RecoverableFrames@OpusStandalone@webrtc@@' \
+             'DecodeRecovered@OpusStandalone@webrtc@@' 'EncoderSet@OpusStandalone@webrtc@@' \
+             'OpusStandaloneBuildInfo@webrtc@@'; do
+    any_hit "?$sym" || gate_fail "G14 (no $sym symbol in webrtc.lib - the stand-alone codec object is not in the library)"
+  done
+
+  QH14="$ARTIFACT/include/rtc_base/qaudion_tuning.h"
+  [ -f "$QH14" ] || gate_fail "G14 (rtc_base/qaudion_tuning.h missing from the staged headers)"
+  for fn in SetOpusDredDuration OpusDredDuration SetOpusDredReceive OpusDredReceive OpusDredTx OpusDredRx OpusDredStats SetOpusDredBuildInfo; do
+    grep -q -F "$fn" "$QH14" || gate_fail "G14 (qaudion_tuning.h does not declare $fn)"
+    any_hit "?${fn}@qaudion@webrtc@@" || gate_fail "G14 (no ${fn}@qaudion symbol in webrtc.lib)"
+  done
+
+  for f in $BINARIES; do
+    bad=$(grep -a -o -E '/EXPORT:[A-Za-z0-9_?@$]+' "$f" | grep -c -E 'OpusStandalone' || true)
+    [ "${bad:-0}" -eq 0 ] 2>/dev/null || gate_fail "G14 ($f has $bad /EXPORT: directive(s) for stand-alone codec symbols)"
+  done
+fi
+echo "::endgroup::"
+gate_ok G14
 
 # ---------------------------------------------------------------------------
 # G10 - Android only: every .class file in classes.jar must be Java 17 or

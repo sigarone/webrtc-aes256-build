@@ -18,6 +18,8 @@ on:
       - 'm150/ci/link-smoke.py'
       - 'm150/ci/gen-build-flags.py'
       - 'm150/ci/test-windows-ci.py'
+      - 'm150/ci/test-gates-windows.sh'
+      - 'm150/gates.sh'
       - '.github/workflows/build-m150-windows.yml'
       - '.github/workflows/test-windows-ci.yml'
   push:
@@ -26,6 +28,8 @@ on:
       - 'm150/ci/link-smoke.py'
       - 'm150/ci/gen-build-flags.py'
       - 'm150/ci/test-windows-ci.py'
+      - 'm150/ci/test-gates-windows.sh'
+      - 'm150/gates.sh'
       - '.github/workflows/build-m150-windows.yml'
       - '.github/workflows/test-windows-ci.yml'
 
@@ -44,3 +48,6 @@ jobs:
 
       - name: Run the tests
         run: python3 m150/ci/test-windows-ci.py
+
+      - name: Run the windows gate self-test (G14 fails closed)
+        run: bash m150/ci/test-gates-windows.sh

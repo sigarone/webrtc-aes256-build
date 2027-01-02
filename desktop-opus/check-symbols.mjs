@@ -52,7 +52,15 @@ const deepPlcHits = ['fargan', 'FARGAN', 'lpcnet', 'LPCNET'].filter(contains);
 const osceRequired = ['lace_af1_gain_bias', 'nolace_af1_gain_bias'].filter(contains);
 const osceBonus = ['osce_enhance_frame', 'OSCE_METHOD_LACE', 'OSCE_METHOD_NOLACE'].filter(contains);
 
+// Deep redundancy (DRED, RDO-VAE): the encoder and decoder networks are registered the same way,
+// under "enc_..." / "dec_..." literal names in dred_rdovae_enc_data.c / dred_rdovae_dec_data.c
+// (checked on the v1.6.1 weights tarball: e.g. "enc_dense1_bias", "dec_dense1_bias"). The
+// statistics tables (dred_rdovae_stats_data.c) carry no names; the link would fail without them
+// because opus_dred_parse references them, so they need no string check.
+const dredRequired = ['enc_dense1_bias', 'dec_dense1_bias'].filter(contains);
+
 console.log(`checked: ${file} (${buf.length} bytes)`);
+console.log(`DRED required hits: ${dredRequired.join(', ') || '(none)'}`);
 console.log(`deep-PLC/FARGAN hits: ${deepPlcHits.join(', ') || '(none)'}`);
 console.log(`OSCE required hits: ${osceRequired.join(', ') || '(none)'}`);
 console.log(`OSCE bonus hits (informational only): ${osceBonus.join(', ') || '(none)'}`);
@@ -70,5 +78,13 @@ if (!contains('nolace_af1_gain_bias')) {
   console.error('FAIL: no NoLACE weight names in the built binary — NoLACE did not compile in');
   failed = true;
 }
+if (!contains('enc_dense1_bias')) {
+  console.error('FAIL: no DRED encoder weight names in the built binary — deep redundancy did not compile in');
+  failed = true;
+}
+if (!contains('dec_dense1_bias')) {
+  console.error('FAIL: no DRED decoder weight names in the built binary — deep redundancy did not compile in');
+  failed = true;
+}
 if (failed) process.exit(1);
-console.log('OK: deep-PLC, LACE and NoLACE weight data all present in the artifact');
+console.log('OK: deep-PLC, LACE, NoLACE and DRED weight data all present in the artifact');

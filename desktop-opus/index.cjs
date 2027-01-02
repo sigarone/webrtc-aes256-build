@@ -7,7 +7,9 @@
 // `complexity` option on the Decoder (passed straight to the native addon),
 // a `set complexity` on the Decoder class (symmetric with the Encoder's, and
 // what a consumer needs to move between 5/6/7 live), and the `osceCompiled`
-// load-time guard.
+// load-time guard. Deep redundancy: Encoder `redundancy`, Decoder
+// offerRedundancy / recoverableFrames / decodeRecovered / clearRedundancy, and the
+// `redundancyCompiled` load-time guard.
 'use strict';
 
 const path = require('node:path');
@@ -38,6 +40,8 @@ const REQ = Object.freeze({
   GET_LAST_PACKET_DURATION: 4039,
   SET_EXPERT_FRAME_DURATION: 4040,
   GET_EXPERT_FRAME_DURATION: 4041,
+  SET_DRED_DURATION: 4050,
+  GET_DRED_DURATION: 4051,
 });
 
 const BANDWIDTH = Object.freeze({
@@ -118,6 +122,13 @@ class Encoder {
     assertOk(this._e.ctl(REQ.SET_MAX_BANDWIDTH, typeof v === 'string' ? BANDWIDTH[v] : v), 'set max_bandwidth');
   }
 
+  /**
+   * Deep redundancy: how much earlier audio each packet carries, in units of 10 ms,
+   * 0..100 (0 = off, the default). Throws for a value outside 0..100 or a non-number.
+   */
+  get redundancy() { return this._e.getRedundancy(); }
+  set redundancy(v) { assertOk(this._e.setRedundancy(v), 'set redundancy'); }
+
   get expert_frame_duration() {
     return FRAME_DURATION_MS[this._e.ctl(REQ.GET_EXPERT_FRAME_DURATION)]
       ?? this._e.ctl(REQ.GET_EXPERT_FRAME_DURATION);
@@ -148,6 +159,24 @@ class Decoder {
   reset() { this._d.reset(); }
   ctl(cmd, value) { return this._d.ctl(cmd, value); }
 
+  /**
+   * Deep redundancy. offerRedundancy(packet): a packet that arrived -> how many samples
+   * before its start its redundancy reaches (0 = none), or a negative libopus code
+   * (-1 empty/oversized packet, -5 not compiled in, -4 invalid packet, ...). Replaces the
+   * previous offer. Parse only; the neural pass runs on the first decodeRecovered().
+   */
+  offerRedundancy(packet) { return this._d.offerRedundancy(packet); }
+  /** Whole frames of frameSize samples the last offer can recover (at most 16; 0 = none). */
+  recoverableFrames(frameSize) { return this._d.recoverableFrames(frameSize); }
+  /**
+   * PCM (Int16 LE, like decode()) of the frame `distance` frames before the offered packet
+   * (1 = the one just before it); 1 <= distance <= recoverableFrames(frameSize), else it
+   * throws. Recover the oldest missing frame first, then decode the offered packet.
+   */
+  decodeRecovered(distance, frameSize) { return this._d.decodeRecovered(distance, frameSize); }
+  /** Forgets the offered packet (reset() does too). */
+  clearRedundancy() { this._d.clearRedundancy(); }
+
   get last_packet_duration() { return this._d.ctl(REQ.GET_LAST_PACKET_DURATION); }
   get complexity() { return this._d.ctl(REQ.GET_COMPLEXITY); }
   /** Move between 5 (deep PLC only) / 6 (LACE) / 7 (NoLACE) live. */
@@ -176,6 +205,12 @@ function buildInfo() { return binding.buildInfo(); }
     throw new Error(
       'desktop-opus: built WITHOUT ENABLE_OSCE — this package exists specifically to ' +
       'add OSCE over the private repo\'s deep-PLC-only addon. Check config.h reached the compiler.'
+    );
+  }
+  if (!info.redundancyCompiled) {
+    throw new Error(
+      'desktop-opus: built WITHOUT deep redundancy (DRED) — ENABLE_DRED missing or its ' +
+      'sources not linked. Check config.h and binding.gyp.'
     );
   }
   if (!info.decoderAcceptsOsceComplexity) {

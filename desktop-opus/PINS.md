@@ -23,10 +23,10 @@ Verified on 2026-12-09:
 - The weights tarball was downloaded in full (134,674,421 bytes) and its
   sha256 matched `a5177ec6fb7d15058e99e57029746100121f68e4890b1467d4094aa336b6013e`.
   Its members include every file of `fetch-opus-dnn-weights.sh`'s
-  `ALLOWED_MEMBERS`, plus the DRED/lossgen files and the `.pth` checkpoints the
-  script does not extract, plus `dnn/bbwenet_data.[ch]` (see below).
+  `ALLOWED_MEMBERS` (the DRED weights and `dnn/bbwenet_data.[ch]` among them), plus the
+  lossgen files and the `.pth` checkpoints the script does not extract.
 - The library source lists of 1.6 are those of `55513e81` except
-  `dnn/bbwenet_data.c` (`lpcnet_sources.mk`); `binding.gyp` was compiled and
+  `dnn/bbwenet_data.c` (`lpcnet_sources.mk`); the DRED files are `DRED_SOURCES` of the same list; `binding.gyp` was compiled and
   linked against the v1.6.1 tree with this directory's `config.h` and the new
   weights.
 
@@ -37,7 +37,13 @@ that only runs after `OPUS_SET_OSCE_BWE(1)`, which nothing here sends) -
 `ENABLE_OSCE_BWE` is not defined. Unlike the phone build (`m150/patches/P4a`,
 `DISABLE_BBWENET`), the addon compiles the bbwenet network and extracts its
 weights: with `DISABLE_BBWENET`, `dnn/osce_structs.h` has an empty struct that
-MSVC rejects (C2016; the first osce-2 build failed on it). DRED and QEXT stay off.
+MSVC rejects (C2016; the first osce-2 build failed on it). QEXT stays off. Deep
+redundancy (DRED) is on since `desktop-opus-dred-1`: `ENABLE_DRED` in `config.h`, the eight files
+of xiph/opus's `DRED_SOURCES` in `binding.gyp` (the same the phone build lists, P24), and the
+three DRED weight files from the same tarball. It is off until a caller sets the encoder's
+`redundancy` (default 0). Checked on the v1.6.1 sources for the MSVC pitfalls above: none of the
+DRED files declares an empty struct or a variable-length array, and their weight files honour
+`DISABLE_DEBUG_FLOAT`. Not compiled with MSVC anywhere but in CI.
 
 ## Source-file provenance (why nothing here was copied from a private repo)
 

@@ -1,6 +1,6 @@
 # desktop-opus
 
-Builds qaudion-desktop's Opus N-API addon (libopus, deep PLC + OSCE) on this
+Builds qaudion-desktop's Opus N-API addon (libopus, deep PLC + OSCE + deep redundancy) on this
 public repo's free GitHub-hosted runners, the same reason the M150 WebRTC
 builds live in `../m150/` instead of the private repos: so recompiling this
 does not spend the owner's own private-repo Actions minutes.
@@ -20,7 +20,8 @@ merely also having OSCE from an unrelated revision.
 | `fetch-opus-source.sh` | Fetches xiph/opus at the pinned commit from the official GitHub mirror |
 | `fetch-opus-dnn-weights.sh` | Verbatim copy of `../m150/fetch-opus-dnn-weights.sh` — downloads + sha256-verifies the DNN weight tarball |
 | `binding.gyp`, `config.h`, `opus_addon.cc`, `index.cjs`, `package.json` | The addon itself — derived from the private repo's `native/` (see PINS.md's provenance section) |
-| `check-symbols.mjs` | CI gate: the built `.node` must contain deep-PLC and OSCE (LACE + NoLACE) weight data, not just report it |
+| `check-symbols.mjs` | CI gate: the built `.node` must contain deep-PLC, OSCE (LACE + NoLACE) and deep redundancy (DRED) weight data, not just report it |
+| `selftest-redundancy.cjs` | Deep redundancy self-test, run by the workflow under Node and inside Electron: build facts, loss recovery on the phone wire profile, hostile arguments to every new call |
 | `buildinfo.sh` | Emits `BUILDINFO.json` for a build (source/weights pins, artifact hash, toolchain versions) |
 
 ## What this does NOT do
@@ -37,8 +38,8 @@ merely also having OSCE from an unrelated revision.
 ## Dispatching a build
 
 Actions tab → `build-desktop-opus` → Run workflow → give it a
-`release_suffix` (e.g. `osce-1`; the resulting tag is
-`desktop-opus-osce-1`). `opus_commit` / `opus_weights_sha256` default to the
+`release_suffix` (e.g. `dred-1`; the resulting tag is
+`desktop-opus-dred-1`). `opus_commit` / `opus_weights_sha256` default to the
 verified pins in `PINS.md` and normally do not need to change.
 
 Output: a GitHub Release with `qaudion-opus-win32-x64.node`,
