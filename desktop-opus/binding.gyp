@@ -1,9 +1,9 @@
 # Build for the desktop-opus addon — libopus (xiph/opus v1.6.1 @ 22244de5, see
-# PINS.md) WITH deep PLC (FARGAN) AND OSCE (LACE/NoLACE).
+# PINS.md) WITH deep PLC (FARGAN), OSCE (LACE/NoLACE) AND deep redundancy (DRED).
 #
 # Derived from qaudion-desktop's native/binding.gyp (private repo, deep-PLC
 # only) — same target name, same include layout, same compiler flags — plus
-# the 5 extra dnn/*.c files OSCE needs. Built HERE, on a public repo's free
+# the 5 extra dnn/*.c files OSCE needs and the 8 DRED files. Built HERE, on a public repo's free
 # runners, so the owner's private-repo Actions minutes are not spent
 # recompiling libopus (same reasoning as the m150 WebRTC builds in this same
 # repo). See ../README.md and PINS.md.
@@ -204,6 +204,17 @@
         "opus/dnn/nolace_data.c",
         # compiled but unused (ENABLE_OSCE_BWE is not defined): see config.h
         "opus/dnn/bbwenet_data.c",
+        # Deep redundancy (DRED): xiph/opus's own DRED_SOURCES (lpcnet_sources.mk,
+        # v1.6.1), the same eight files the phone build lists (m150/patches/P24).
+        # The three *_data.c are the weights (fetch-opus-dnn-weights.sh).
+        "opus/dnn/dred_coding.c",
+        "opus/dnn/dred_decoder.c",
+        "opus/dnn/dred_encoder.c",
+        "opus/dnn/dred_rdovae_dec.c",
+        "opus/dnn/dred_rdovae_dec_data.c",
+        "opus/dnn/dred_rdovae_enc.c",
+        "opus/dnn/dred_rdovae_enc_data.c",
+        "opus/dnn/dred_rdovae_stats_data.c",
       ],
       "conditions": [
         [ "target_arch=='x64'", {

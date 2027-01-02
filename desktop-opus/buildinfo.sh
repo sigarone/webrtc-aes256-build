@@ -29,7 +29,7 @@ cat <<JSON
   "opus_commit": "$OPUS_COMMIT",
   "opus_dnn_weights_url": "https://media.xiph.org/opus/models/opus_data-${WEIGHTS_SHA256}.tar.gz",
   "opus_dnn_weights_sha256": "$WEIGHTS_SHA256",
-  "features": ["ENABLE_DEEP_PLC", "ENABLE_OSCE", "DISABLE_DEBUG_FLOAT"],
+  "features": ["ENABLE_DEEP_PLC", "ENABLE_OSCE", "ENABLE_DRED", "DISABLE_DEBUG_FLOAT"],
   "node_version": "${NODE_VERSION:-unknown}",
   "electron_version": "${ELECTRON_VERSION:-unknown}",
   "runner_os": "${RUNNER_OS:-unknown}",

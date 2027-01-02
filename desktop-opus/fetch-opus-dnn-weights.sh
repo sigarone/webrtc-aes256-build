@@ -5,7 +5,7 @@
 # sources plus the OSCE LACE/NoLACE weights (see the comment near
 # ALLOWED_MEMBERS) into <opus_src>/dnn/.
 #
-# COPY of m150/fetch-opus-dnn-weights.sh (one difference: dnn/bbwenet_data.[ch] are extracted too, see config.h) (same repo, same pinned
+# COPY of m150/fetch-opus-dnn-weights.sh (one difference: dnn/bbwenet_data.[ch] are extracted too, see config.h; the list of DRED files is the same) (same repo, same pinned
 # Opus commit — see desktop-opus/PINS.md for why the desktop addon uses the
 # SAME commit as the phone builds instead of an independently-chosen one):
 # the pin, the allow-list and the verification logic are already reviewed
@@ -52,8 +52,9 @@ MODEL_URL="https://media.xiph.org/opus/models/opus_data-${MODEL_SHA256}.tar.gz"
 # P4a compiles in on arm64 and x64 (ENABLE_OSCE; complexity 6 = LACE, 7 =
 # NoLACE, kQaudionDefaultDecoderComplexity = 7). The tarball of v1.6.1 also
 # has the OSCE-BWE model (dnn/bbwenet_data.[ch]); the desktop addon compiles it
-# (unused: MSVC needs the BWE structs, see desktop-opus/config.h), so it is extracted here. DRED (dred_rdovae_*, lossgen_data) is intentionally NOT
-# extracted: DRED is off and those files are the bulk of the tarball.
+# (unused: MSVC needs the BWE structs, see desktop-opus/config.h), so it is extracted here. The DRED networks
+# (dred_rdovae_{enc,dec,stats}_data.[ch]) are extracted and compiled: the addon carries deep redundancy.
+# The packet-loss generator (lossgen_data) is not: nothing compiles it.
 # Every one of these files is compiled into the library (no USE_WEIGHTS_FILE),
 # so nothing is ever fetched at runtime.
 # The three dred_rdovae_*.h HEADERS are extracted too (security review,
@@ -61,9 +62,10 @@ MODEL_URL="https://media.xiph.org/opus/models/opus_data-${MODEL_SHA256}.tar.gz"
 # dred_rdovae_dec_data.h / dnn/dred_rdovae_dec.h (-> dred_rdovae_stats_data.h)
 # and dnn/nnet.c includes dred_rdovae_constants.h unconditionally, so the
 # arm64 build fails without them (verified with a real clang arm64 compile of
-# third_party/opus:opus on the pinned tree). They are declarations/constants
-# only; no DRED .c (and no DRED weight data) is extracted or compiled.
-ALLOWED_MEMBERS="dnn/plc_data.c dnn/plc_data.h dnn/fargan_data.c dnn/fargan_data.h dnn/pitchdnn_data.c dnn/pitchdnn_data.h dnn/lace_data.c dnn/lace_data.h dnn/nolace_data.c dnn/nolace_data.h dnn/bbwenet_data.c dnn/bbwenet_data.h dnn/dred_rdovae_constants.h dnn/dred_rdovae_dec_data.h dnn/dred_rdovae_stats_data.h"
+# third_party/opus:opus on the pinned tree). The DRED weight data
+# (dred_rdovae_enc_data.[ch], dred_rdovae_dec_data.c, dred_rdovae_stats_data.c) is
+# extracted and compiled as well, from the same pinned tarball (as m150/P24 does).
+ALLOWED_MEMBERS="dnn/plc_data.c dnn/plc_data.h dnn/fargan_data.c dnn/fargan_data.h dnn/pitchdnn_data.c dnn/pitchdnn_data.h dnn/lace_data.c dnn/lace_data.h dnn/nolace_data.c dnn/nolace_data.h dnn/bbwenet_data.c dnn/bbwenet_data.h dnn/dred_rdovae_constants.h dnn/dred_rdovae_dec_data.h dnn/dred_rdovae_stats_data.h dnn/dred_rdovae_enc_data.h dnn/dred_rdovae_enc_data.c dnn/dred_rdovae_dec_data.c dnn/dred_rdovae_stats_data.c"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

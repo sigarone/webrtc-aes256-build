@@ -1,6 +1,6 @@
 name: build-desktop-opus
 
-# Builds the qaudion-desktop Opus N-API addon (libopus, deep PLC + OSCE) on
+# Builds the qaudion-desktop Opus N-API addon (libopus, deep PLC + OSCE + deep redundancy) on
 # THIS public repo's free runners, so the owner's private qaudion-desktop
 # repo does not spend its own Actions minutes recompiling it — same reason
 # the M150 WebRTC builds live here (see m150/README.md) rather than in the
@@ -15,7 +15,7 @@ name: build-desktop-opus
 #                                         their official public hosts, NEVER
 #                                         from qaudion-desktop; compiles;
 #                                         self-tests under Node AND Electron;
-#                                         gates on deep-PLC/OSCE symbols;
+#                                         gates on deep-PLC/OSCE/DRED symbols;
 #                                         uploads a workflow artifact only
 #                                         (no repo/release access in this
 #                                         job).
@@ -39,7 +39,7 @@ on:
   workflow_dispatch:
     inputs:
       release_suffix:
-        description: "appended to the tag, e.g. osce-1 (the FULL tag - desktop-opus-<this> - must not already exist)"
+        description: "appended to the tag, e.g. dred-1 (the FULL tag - desktop-opus-<this> - must not already exist)"
         required: true
       dry_run:
         description: "true = build, gate and measure, publish nothing (default false)"
@@ -162,6 +162,7 @@ jobs:
           cp ctrl/desktop-opus/binding.gyp "$RUNNER_TEMP/work/"
           cp ctrl/desktop-opus/config.h "$RUNNER_TEMP/work/"
           cp ctrl/desktop-opus/index.cjs "$RUNNER_TEMP/work/"
+          cp ctrl/desktop-opus/selftest-redundancy.cjs "$RUNNER_TEMP/work/"
           cp ctrl/desktop-opus/package.json "$RUNNER_TEMP/work/"
           ls -la "$RUNNER_TEMP/work"
 
@@ -182,7 +183,7 @@ jobs:
           npx node-gyp configure --arch=${{ matrix.arch }}
           npx node-gyp build
 
-      - name: Gate — deep-PLC and OSCE (LACE + NoLACE) data actually compiled in
+      - name: Gate — deep-PLC, OSCE (LACE + NoLACE) and deep redundancy (DRED) data actually compiled in
         run: node ctrl/desktop-opus/check-symbols.mjs "$RUNNER_TEMP/work/build/Release/qaudion_opus.node"
 
       # The x86 SIMD build against the previous release (plain C), both loaded in one process on this runner:
@@ -232,6 +233,14 @@ jobs:
             console.log('OK: deep PLC + OSCE (complexity 5/6/7) all live under Node');
           "
 
+      # Deep redundancy: build facts (compiled in, SIMD kernel named), loss recovery on the phone wire
+      # profile (recovered closer to the original than concealment), and the hostile-argument cases
+      # of every new call (wrong types, ranges, empty/detached/oversized buffers, truncated and
+      # bit-flipped packets). Exit 1 on any failed check.
+      - name: Self-test deep redundancy under Node (loss recovery, hostile arguments)
+        working-directory: ${{ runner.temp }}/work
+        run: node selftest-redundancy.cjs .
+
       - name: Rebuild against Electron's ABI for the in-Electron self-test
         working-directory: ${{ runner.temp }}/work
         run: |
@@ -267,6 +276,10 @@ jobs:
               for (let i = 0; i < 2880; i++) energy += Math.abs(view.getInt16(i * 2, true));
               if (energy === 0) throw new Error('NoLACE concealment returned digital silence');
               console.log('OK inside Electron: OSCE (NoLACE, complexity 7) live');
+              const red = require('./selftest-redundancy.cjs').runAll(opus);
+              console.log('electron deep redundancy self-test:', red.checks, 'checks,', red.failed, 'failed');
+              if (red.failed) throw new Error(red.failed + ' deep redundancy checks failed');
+              console.log('OK inside Electron: deep redundancy (recovery, hostile arguments) live');
               app.exit(0);
             } catch (err) {
               console.error('FAIL inside Electron:', err && err.message);
@@ -360,5 +373,5 @@ jobs:
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
-            --notes "Desktop Opus addon (deep PLC + OSCE), source xiph/opus@${IN_OPUS_COMMIT}, weights sha256 ${IN_WEIGHTS_SHA256}. See BUILDINFO.json and the build-provenance attestation." \
+            --notes "Desktop Opus addon (deep PLC + OSCE + deep redundancy), source xiph/opus@${IN_OPUS_COMMIT}, weights sha256 ${IN_WEIGHTS_SHA256}. See BUILDINFO.json and the build-provenance attestation." \
             out/*

@@ -66,6 +66,21 @@
  * runtime (opus_addon.cc) for it to engage. */
 #define ENABLE_DEEP_PLC 1
 
+/* Deep redundancy (DRED, RDO-VAE). Compiled in, and OFF until used: the encoder
+ * adds earlier audio (up to one second) to each packet only after
+ * OPUS_SET_DRED_DURATION (opus_addon.cc: Encoder.redundancy, default 0), and the
+ * decoder rebuilds lost frames from a later packet through opus_dred_parse /
+ * opus_dred_process / opus_decoder_dred_decode (opus_addon.cc: Decoder
+ * offerRedundancy / recoverableFrames / decodeRecovered). Macro name is
+ * xiph/opus's own (configure.ac --enable-dred; CMakeLists.txt OPUS_DRED), the
+ * same the phone build defines (m150/patches/P24-opus-dred-build.patch). The
+ * weights are dnn/dred_rdovae_{enc,dec,stats}_data.c (fetch-opus-dnn-weights.sh),
+ * compiled in (no USE_WEIGHTS_FILE). No new CPU dispatch: the DRED networks run
+ * through the same compute_linear dispatch as deep PLC (the dnn/x86 files). On the MSVC
+ * pitfalls noted below: none of the DRED sources declares an empty struct or a
+ * variable-length array, and their weight files honour DISABLE_DEBUG_FLOAT. */
+#define ENABLE_DRED 1
+
 /* OSCE (LACE / NoLACE) — the reason this addon exists. Compiled in as
  * arm64/x64-agnostic plain C (see the "No runtime CPU dispatch" note above);
  * engages at runtime when the decoder is set to complexity 6 (LACE) or 7

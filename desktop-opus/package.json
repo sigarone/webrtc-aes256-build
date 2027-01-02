@@ -2,7 +2,7 @@
   "name": "desktop-opus-addon",
   "version": "0.0.0",
   "private": true,
-  "description": "N-API addon: libopus (deep PLC + OSCE) for qaudion-desktop. Built here (public repo) so the addon is compiled on free GitHub-hosted runners instead of the private qaudion-desktop repo's own Actions minutes. Not published to npm; consumed by qaudion-desktop as a downloaded, sha256-verified GitHub Release asset (see ../README.md).",
+  "description": "N-API addon: libopus with deep packet-loss concealment, enhancement and deep redundancy. Built here (public repo) so the addon is compiled on free GitHub-hosted runners instead of the private qaudion-desktop repo's own Actions minutes. Not published to npm; consumed by qaudion-desktop as a downloaded, sha256-verified GitHub Release asset (see ../README.md).",
   "gypfile": true,
   "scripts": {
     "build:electron": "node -e \"const cp=require('child_process');const v=require('./package.json').devDependencies.electron.replace(/^[^0-9]*/,'');const run=c=>cp.execSync(c,{stdio:'inherit'});run('npx node-gyp configure --target='+v+' --dist-url=https://electronjs.org/headers');run('npx node-gyp build')\""
