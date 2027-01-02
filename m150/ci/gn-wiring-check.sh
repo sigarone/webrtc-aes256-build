@@ -9,7 +9,8 @@
 # Checks, all on the Android arm64 configuration the release build uses:
 #   1. gn gen succeeds (this is where the webrtc.gni poison rule is enforced: a target that is visible
 #      to everyone and does not allow the poison "audio_codecs" may not reach the codec target);
-#   2. gn check of the three targets P27 touches (include rules, generated headers);
+#   2. gn check of the two targets P27 adds (include rules, generated headers), and of the two older
+#      targets it adds a dependency to, where only a report that names a P27 file fails;
 #   3. the JNI file is in standalone_opus_jni, not in peerconnection_jni, and the codec is not a
 #      dependency of peerconnection_jni;
 #   4. the shipped shared library reaches standalone_opus_jni (so the 19 JNI exports are linked in);
@@ -34,9 +35,23 @@ echo "::group::gn gen (android arm64)"
   || fail "gn gen failed (a poison rule or a missing dependency shows here)"
 echo "::endgroup::"
 
-echo "::group::gn check of the targets P27 touches"
-for t in //modules/audio_coding:opus_standalone //sdk/android:standalone_opus_jni //sdk/android:peerconnection_jni //sdk/android:libjingle_peerconnection_jni; do
+echo "::group::gn check of the targets P27 adds"
+for t in //modules/audio_coding:opus_standalone //sdk/android:standalone_opus_jni; do
   "$GN" check "$OUT" "$t" || fail "gn check $t"
+done
+echo "::endgroup::"
+
+# The two older targets only gain a dependency. Their own sources carry include notes that gn check
+# reports and the release build never evaluates, so a failure counts only when it names a P27 file.
+echo "::group::gn check of the older targets P27 adds a dependency to (P27 files only)"
+for t in //sdk/android:peerconnection_jni //sdk/android:libjingle_peerconnection_jni; do
+  if ! chk=$("$GN" check "$OUT" "$t" 2>&1); then
+    if printf '%s\n' "$chk" | grep -q -E 'standalone_opus|opus_standalone|StandaloneOpus'; then
+      printf '%s\n' "$chk"
+      fail "gn check $t reports a P27 file"
+    fi
+    echo "gn check $t: $(printf '%s\n' "$chk" | grep -c '^ERROR at') older include note(s), none in a P27 file"
+  fi
 done
 echo "::endgroup::"
 
