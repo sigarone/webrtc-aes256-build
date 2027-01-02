@@ -1555,7 +1555,7 @@ index 0000000..b1cd979
 +    jint channels,
 +    jint application,
 +    jint options,
-+    const jni_zero::JavaParamRef<jintArray>& error) {
++    const JavaParamRef<jintArray>& error) {
 +  return MakeHandle(env, error.obj(), sample_rate_hz, channels, application,
 +                    /*enc=*/true, /*dec=*/false, options);
 +}
@@ -1563,10 +1563,10 @@ index 0000000..b1cd979
 +static jint JNI_StandaloneOpusEncoder_Encode(
 +    JNIEnv* env,
 +    jlong handle,
-+    const jni_zero::JavaParamRef<jshortArray>& pcm,
++    const JavaParamRef<jshortArray>& pcm,
 +    jint pcm_offset,
 +    jint frame_size,
-+    const jni_zero::JavaParamRef<jbyteArray>& out,
++    const JavaParamRef<jbyteArray>& out,
 +    jint out_offset,
 +    jint max_bytes) {
 +  Handle* h = AsHandle(handle);
@@ -1603,7 +1603,7 @@ index 0000000..b1cd979
 +    JNIEnv* env,
 +    jlong handle,
 +    jint request,
-+    const jni_zero::JavaParamRef<jintArray>& value) {
++    const JavaParamRef<jintArray>& value) {
 +  Handle* h = AsHandle(handle);
 +  return h ? GetCtl(env, h, true, request, value.obj()) : kInvalidState;
 +}
@@ -1624,7 +1624,7 @@ index 0000000..b1cd979
 +    jint sample_rate_hz,
 +    jint channels,
 +    jint options,
-+    const jni_zero::JavaParamRef<jintArray>& error) {
++    const JavaParamRef<jintArray>& error) {
 +  return MakeHandle(env, error.obj(), sample_rate_hz, channels,
 +                    /*application=*/0, /*enc=*/false, /*dec=*/true, options);
 +}
@@ -1632,10 +1632,10 @@ index 0000000..b1cd979
 +static jint JNI_StandaloneOpusDecoder_Decode(
 +    JNIEnv* env,
 +    jlong handle,
-+    const jni_zero::JavaParamRef<jbyteArray>& data,
++    const JavaParamRef<jbyteArray>& data,
 +    jint offset,
 +    jint length,
-+    const jni_zero::JavaParamRef<jshortArray>& pcm,
++    const JavaParamRef<jshortArray>& pcm,
 +    jint pcm_offset,
 +    jint frame_size,
 +    jboolean fec) {
@@ -1671,7 +1671,7 @@ index 0000000..b1cd979
 +static jint JNI_StandaloneOpusDecoder_Offer(
 +    JNIEnv* env,
 +    jlong handle,
-+    const jni_zero::JavaParamRef<jbyteArray>& data,
++    const JavaParamRef<jbyteArray>& data,
 +    jint offset,
 +    jint length) {
 +  Handle* h = AsHandle(handle);
@@ -1697,7 +1697,7 @@ index 0000000..b1cd979
 +    jlong handle,
 +    jint distance_frames,
 +    jint frame_size,
-+    const jni_zero::JavaParamRef<jshortArray>& pcm,
++    const JavaParamRef<jshortArray>& pcm,
 +    jint pcm_offset) {
 +  Handle* h = AsHandle(handle);
 +  if (!h) return kInvalidState;
@@ -1734,7 +1734,7 @@ index 0000000..b1cd979
 +    JNIEnv* env,
 +    jlong handle,
 +    jint request,
-+    const jni_zero::JavaParamRef<jintArray>& value) {
++    const JavaParamRef<jintArray>& value) {
 +  Handle* h = AsHandle(handle);
 +  return h ? GetCtl(env, h, false, request, value.obj()) : kInvalidState;
 +}
