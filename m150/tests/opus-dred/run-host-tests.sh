@@ -26,7 +26,7 @@ JOBS=${JOBS:-2}
 echo "::group::extract the recovery code from the patch"
 rm -rf "$WORK/src"
 mkdir -p "$WORK/src"
-(cd "$WORK/src" && git apply --include='modules/audio_coding/codecs/opus/opus_dred_recovery.*' "$PATCH")
+(cd "$WORK/src" && git apply --include='modules/audio_coding/codecs/opus/opus_dred_recovery.*' --include='modules/audio_coding/neteq/recovered_frame_budget.h' "$PATCH")
 ls "$WORK/src/modules/audio_coding/codecs/opus"
 # The include path of the WebRTC tree, pointed at the plain libopus checkout.
 mkdir -p "$WORK/src/third_party/opus"

@@ -104,7 +104,7 @@ T22_FILTER="QaudionOpusLossPolicy.*"
 # the host CPU, one line per created encoder); the sample lines are printed. Same file
 # and splice as T12. Both configs.
 T23_FILTER="QaudionOpusRuntimeInfo.*"
-# T24 + T25 (P25/P26, modules_unittests): deep redundancy. T24: off by default; on, the real
+# T24 + T25 (P25/P26, modules_unittests, 14 tests): deep redundancy. T24: off by default; on, the real
 # encoder sends redundancy, no in-band FEC, hint 10 %, packets of the same size, switchable mid-call,
 # out-of-range values ignored, the stats line. T25: the real decoder offers the frames a gap lost from
 # the next packet's redundancy (oldest first, priority 2), decodes them in order, counts late and
@@ -181,7 +181,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
   # Minimum number of tests a filter must select. T6/T11 are ours: if a guard
   # (#if) ever drops most of them the remaining few must not keep the job green.
   min=1
-  case "$name" in T6) min=16 ;; T11) min=14 ;; T12) min=4 ;; T23) min=4 ;; T24) min=11 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
+  case "$name" in T6) min=16 ;; T11) min=14 ;; T12) min=4 ;; T23) min=4 ;; T24) min=14 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
   if [ "${n:-0}" -lt "$min" ]; then
     echo "::error::$name: filter '$filt' selects ${n:-0} test(s) in $bin, expected at least $min - the check would silently pass"
     exit 1

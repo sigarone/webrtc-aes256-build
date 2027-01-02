@@ -21,10 +21,14 @@
 #include <vector>
 
 #include "modules/audio_coding/codecs/opus/opus_dred_recovery.h"
+#include "modules/audio_coding/neteq/recovered_frame_budget.h"
 #include "third_party/opus/src/include/opus.h"
 
 using webrtc::OpusDredProbe;
 using webrtc::OpusDredRecovery;
+using webrtc::RecoveredFramesToKeep;
+using webrtc::kRecoveredFramesMaxPerPacket;
+using webrtc::kRecoveredFramesReserveSlots;
 
 namespace {
 
@@ -397,7 +401,23 @@ void TestRandom(double p, uint64_t seed, int fs, double min_ratio) {
   CHECK(r.n_snr_rec == 0 || r.snr_recovered < 6.0);
 }
 
-void TestBurst(int ms, double min_mean, double max_mean, int min_each) {
+// The frames that can be recovered after a burst: the lost frame j (oldest
+// first, of `frames`) lies (frames - j) * kFrame samples before the packet
+// that ends the burst, and the redundancy reaches back exactly as far as a
+// full parse of that packet says, measured separately from the recovery.
+int ExpectedRecovered(const Stream& s, size_t carrier, size_t frames) {
+  OpusDredProbe probe;
+  const int reach = probe.ReachSamples(s.packets[carrier].data(),
+                                       s.packets[carrier].size(), kFs);
+  CHECK(reach >= 0);
+  int n = 0;
+  for (size_t j = 0; j < frames; ++j) {
+    if (static_cast<int64_t>(frames - j) * kFrame <= reach) ++n;
+  }
+  return std::min<int>(n, static_cast<int>(kRecoveredFramesMaxPerPacket));
+}
+
+void TestBurst(int ms, double min_fraction) {
   std::printf("burst %d ms at 9 positions\n", ms);
   const Stream& s = OnStream();
   const auto& ref = RefDecode(kFs);
@@ -416,6 +436,8 @@ void TestBurst(int ms, double min_mean, double max_mean, int min_each) {
     CHECK(r.recovered + r.concealed == static_cast<int>(frames));
     // What is offered is exactly the newest frames the redundancy reaches.
     CHECK(r.c.frames_offered == static_cast<uint64_t>(r.recovered));
+    // The exact assertion: what comes back is what the carrier reaches.
+    CHECK(r.recovered == ExpectedRecovered(s, start + frames, frames));
     sum += r.recovered;
     ++count;
     worst = std::min(worst, r.recovered);
@@ -430,8 +452,210 @@ void TestBurst(int ms, double min_mean, double max_mean, int min_each) {
       "error %.1f dB (recovered) %.1f dB (concealed)\n",
       static_cast<int>(mean + 0.5), frames, worst, n_rec ? err_rec / n_rec : 0.0,
       n_plc ? err_plc / n_plc : 0.0);
-  CHECK_RANGE(mean, min_mean, max_mean);
-  CHECK(worst >= min_each);
+  // Only a loose quality check, on top of the exact one above: the encoder
+  // spends the redundancy where the signal needs it, so how far it reaches
+  // depends on the signal and, a little, on the CPU. On average more than
+  // `min_fraction` of the burst must come back on this stream.
+  CHECK(mean >= min_fraction * static_cast<double>(frames));
+}
+
+// What the jitter buffer does with the recovered frames of one packet: a model
+// of the packet buffer (a full buffer is flushed by the next insertion, real
+// packets included), with the insertion rule that NetEq applies.
+struct BufferModel {
+  size_t cap;
+  size_t size = 0;
+  bool flushed = false;
+  explicit BufferModel(size_t c) : cap(c) {}
+  void Insert() {
+    if (size >= cap) {
+      size = 0;
+      flushed = true;
+    }
+    ++size;
+  }
+  size_t Free() const { return cap > size ? cap - size : 0; }
+};
+
+void TestInsertionPlan() {
+  std::printf("recovered frames never flush the packet buffer\n");
+  CHECK(RecoveredFramesToKeep(16, 15, 2, 16) == 13);
+  CHECK(RecoveredFramesToKeep(16, 2, 2, 16) == 0);
+  CHECK(RecoveredFramesToKeep(16, 0, 2, 16) == 0);
+  CHECK(RecoveredFramesToKeep(3, 15, 2, 16) == 3);
+  CHECK(RecoveredFramesToKeep(400, 100, 2, 16) == 16);
+  CHECK(RecoveredFramesToKeep(0, 15, 2, 16) == 0);
+  const size_t kCap = 17;  // the limit the apps set
+  // An outage of one second with 60 ms packets (16 frames to recover) while
+  // one packet is still buffered: the case the feature exists for.
+  {
+    BufferModel before_fix(kCap);
+    before_fix.Insert();                                   // buffered packet
+    before_fix.Insert();                                   // the real packet
+    for (int i = 0; i < 16; ++i) before_fix.Insert();      // all 16 frames
+    CHECK(before_fix.flushed);  // inserting everything loses the real packet
+    BufferModel m(kCap);
+    m.Insert();
+    m.Insert();
+    const size_t keep =
+        RecoveredFramesToKeep(16, m.Free(), kRecoveredFramesReserveSlots,
+                             kRecoveredFramesMaxPerPacket);
+    for (size_t i = 0; i < keep; ++i) m.Insert();
+    CHECK(!m.flushed);
+    CHECK(m.size == 2 + keep);
+    CHECK(m.Free() >= kRecoveredFramesReserveSlots);
+  }
+  // Any buffer fill, any number of playable frames (2.5 ms packets make 400).
+  for (size_t buffered = 0; buffered < kCap; ++buffered) {
+    for (size_t candidates = 0; candidates <= 400; candidates += 7) {
+      BufferModel m(kCap);
+      for (size_t i = 0; i < buffered; ++i) m.Insert();
+      m.Insert();  // the real packet of the carrier
+      const size_t keep =
+          RecoveredFramesToKeep(candidates, m.Free(), kRecoveredFramesReserveSlots,
+                               kRecoveredFramesMaxPerPacket);
+      CHECK(keep <= kRecoveredFramesMaxPerPacket);
+      for (size_t i = 0; i < keep; ++i) m.Insert();
+      CHECK(!m.flushed);
+    }
+  }
+}
+
+void TestStaleState() {
+  std::printf("stale position: switch off and on, backward jump, reorder\n");
+  const Stream& s = OnStream();
+  OpusDecoder* dec = NewDecoder(kFs);
+  std::vector<int16_t> buf(kFrame);
+  // Switch off and on again: the engine resets the core while it is off, so
+  // the first packet afterwards is the start of a stream, not a gap.
+  {
+    OpusDredRecovery rec(kFs);
+    for (uint32_t i = 0; i < 20; ++i) {
+      rec.OnPacket(s.packets[i].data(), s.packets[i].size(), 5 + i * kFrame,
+                   kFrame);
+    }
+    rec.Reset();  // receive switch turned off
+    auto res = rec.OnPacket(s.packets[60].data(), s.packets[60].size(),
+                            5 + 60 * kFrame, kFrame);
+    CHECK(res.frames.empty() && res.missing_frames == 0);
+    CHECK(rec.counters().gaps == 0);
+  }
+  // A timestamp base that jumps backward by far more than a second: the
+  // packet starts a new stream (no recovery for it), and recovery works again
+  // from the packets after it.
+  {
+    OpusDredRecovery rec(kFs);
+    uint32_t ts = 1000000;
+    for (int i = 0; i < 30; ++i, ts += kFrame) {
+      rec.OnPacket(s.packets[i].data(), s.packets[i].size(), ts, kFrame);
+    }
+    const uint32_t base = ts - 12 * kFs;  // twelve seconds back
+    auto res = rec.OnPacket(s.packets[30].data(), s.packets[30].size(), base,
+                            kFrame);
+    CHECK(res.frames.empty() && res.missing_frames == 0);
+    CHECK(rec.counters().gaps == 0);
+    // Packet 31 is lost, 32 arrives: one frame is missing and comes back as far
+    // as the carrier reaches.
+    res = rec.OnPacket(s.packets[32].data(), s.packets[32].size(),
+                       base + 2 * kFrame, kFrame);
+    CHECK(rec.counters().gaps == 1);
+    CHECK(res.missing_frames == 1);
+    CHECK(static_cast<int>(res.frames.size()) == ExpectedRecovered(s, 32, 1));
+    for (auto& f : res.frames) rec.OnFrameDestroyed(f.fate);
+  }
+  // A forward jump of more than ten seconds restarts too, without a gap.
+  {
+    OpusDredRecovery rec(kFs);
+    rec.OnPacket(s.packets[0].data(), s.packets[0].size(), 0, kFrame);
+    auto res = rec.OnPacket(s.packets[1].data(), s.packets[1].size(),
+                            20u * kFs, kFrame);
+    CHECK(res.frames.empty() && rec.counters().gaps == 0);
+    res = rec.OnPacket(s.packets[3].data(), s.packets[3].size(),
+                       20u * kFs + 2 * kFrame, kFrame);
+    CHECK(rec.counters().gaps == 1);
+    for (auto& f : res.frames) rec.OnFrameDestroyed(f.fate);
+  }
+  // A packet that arrives late by a few frames is a reorder, not a restart:
+  // the position stays, and the packet after the newest is no gap.
+  {
+    OpusDredRecovery rec(kFs);
+    uint32_t t = 7;
+    rec.OnPacket(s.packets[0].data(), s.packets[0].size(), t, kFrame);
+    rec.OnPacket(s.packets[2].data(), s.packets[2].size(), t + 2 * kFrame,
+                 kFrame);
+    const uint64_t gaps = rec.counters().gaps;
+    rec.OnPacket(s.packets[1].data(), s.packets[1].size(), t + kFrame, kFrame);
+    rec.OnPacket(s.packets[3].data(), s.packets[3].size(), t + 3 * kFrame,
+                 kFrame);
+    CHECK(rec.counters().gaps == gaps);
+  }
+  opus_decoder_destroy(dec);
+}
+
+// Hostile input through the entry points the engine uses: the packet time
+// comes from the library (as PacketDuration does), then OnPacket, then the
+// decode of whatever was offered.
+void TestHostileInput() {
+  std::printf("hostile packets: random bytes, truncated and rewritten tails\n");
+  const Stream& s = OnStream();
+  Rng rng(99);
+  OpusDecoder* dec = NewDecoder(kFs);
+  OpusDredRecovery rec(kFs);
+  OpusDredProbe probe;
+  std::vector<int16_t> buf(5760);
+  uint32_t ts = 0;
+  long offered = 0, tried = 0;
+  auto feed = [&](const std::vector<uint8_t>& p) {
+    if (p.empty()) return;
+    const int dur = opus_packet_get_nb_samples(p.data(),
+                                               static_cast<opus_int32>(p.size()),
+                                               kFs);
+    probe.RedundancyBytes(p.data(), p.size());
+    probe.ReachSamples(p.data(), p.size(), kFs);
+    if (dur <= 0) return;
+    ++tried;
+    ts += static_cast<uint32_t>(dur) * (1 + rng.Next() % 3);
+    auto res = rec.OnPacket(p.data(), p.size(), ts, dur);
+    for (auto& f : res.frames) {
+      ++offered;
+      rec.Decode(dec, res.parsed.get(), f.fate, f.offset_samples, buf.data(),
+                 dur);
+      rec.OnFrameDestroyed(f.fate);
+    }
+  };
+  // Fully random payloads, a third of them with a TOC byte that asks for the
+  // padding (code 3 frame count byte with the padding flag).
+  for (int it = 0; it < 20000; ++it) {
+    std::vector<uint8_t> p(1 + rng.Next() % 400);
+    for (auto& b : p) b = static_cast<uint8_t>(rng.Next());
+    if (it % 3 == 0 && p.size() > 3) {
+      p[0] = static_cast<uint8_t>((p[0] & 0xfc) | 3);
+      p[1] = static_cast<uint8_t>(0x40 | (p[1] & 0x3f));  // padding flag
+    }
+    feed(p);
+  }
+  // Every truncation of the tail of valid packets (cuts inside the extension
+  // header and its payload), and tails rewritten with random bytes.
+  for (int k = 0; k < 40; ++k) {
+    const std::vector<uint8_t>& valid = s.packets[20 + k];
+    for (size_t cut = 1; cut <= valid.size(); ++cut) {
+      feed(std::vector<uint8_t>(valid.begin(), valid.begin() + cut));
+    }
+    for (int r = 0; r < 200; ++r) {
+      std::vector<uint8_t> p = valid;
+      const size_t from = p.size() > 120 ? p.size() - 120 : 1;
+      const size_t n = 1 + rng.Next() % 8;
+      for (size_t i = 0; i < n; ++i) {
+        p[from + rng.Next() % (p.size() - from)] = static_cast<uint8_t>(rng.Next());
+      }
+      feed(p);
+    }
+  }
+  std::printf("  %ld packets parsed, %ld frames offered and decoded, errors=%llu\n",
+              tried, offered,
+              static_cast<unsigned long long>(rec.counters().errors));
+  CHECK(tried > 1000);
+  opus_decoder_destroy(dec);
 }
 
 void TestOutage() {
@@ -697,11 +921,14 @@ int main(int argc, char** argv) {
   // signal (and on the CPU the encoder ran on, which changes the rate split
   // slightly), so the bounds are on the mean over positions and are loose on
   // the worst one.
-  TestBurst(120, 1.8, 2, 1);
-  TestBurst(240, 3, 4, 0);
-  TestBurst(480, 5.5, 8, 2);
-  TestBurst(960, 3, 14, 0);
+  TestBurst(120, 0.8);
+  TestBurst(240, 0.7);
+  TestBurst(480, 0.6);
+  TestBurst(960, 0.4);
   TestOutage();
+  TestInsertionPlan();
+  TestStaleState();
+  TestHostileInput();
   TestUnknownVersion();
   TestGapNotWholeFrames();
   TestWrap();

@@ -733,6 +733,42 @@ class OpusDredReceive : public OpusDred {
     return result.frame->Decode(pcm);
   }
 
+  // How far back, in samples, the redundancy of packet `index` reaches: a full
+  // one second parse of that packet, measured apart from the decoder under
+  // test. A lost frame `n` packets before it can be recovered exactly when
+  // n * 2880 <= this (60 ms packets at 48 kHz).
+  int Reach(size_t index) {
+    OpusDredProbe probe;
+    return probe.ReachSamples(packets_[index].bytes.data(),
+                              packets_[index].bytes.size(), 48000);
+  }
+
+  // Frames of a gap of `lost` packets before packet `index` that the carrier
+  // reaches (at most the frames one packet may offer).
+  size_t Coverable(size_t index, size_t lost) {
+    const int reach = Reach(index);
+    size_t n = 0;
+    for (size_t k = 1; k <= lost; ++k) {
+      if (static_cast<int64_t>(k) * 2880 <= reach) ++n;
+    }
+    return std::min<size_t>(n, 16);
+  }
+
+  // The first packet at or after `first_lost + min_lost` whose redundancy
+  // reaches all of the packets lost since `first_lost`, so that a test that
+  // needs frames to work with does not depend on where the encoder put its
+  // redundancy.
+  size_t CarrierThatCoversAll(size_t first_lost, size_t min_lost) {
+    for (size_t c = first_lost + min_lost; c < first_lost + min_lost + 12;
+         ++c) {
+      if (Coverable(c, c - first_lost) == c - first_lost) {
+        return c;
+      }
+    }
+    ADD_FAILURE() << "no packet in the stream covers its gap";
+    return first_lost + min_lost;
+  }
+
   std::vector<Pkt> packets_;
   FieldTrials field_trials_ = CreateTestFieldTrials("");
   std::unique_ptr<AudioDecoderOpusImpl> decoder_;
@@ -751,15 +787,17 @@ TEST_F(OpusDredReceive, AStreamWithoutLossIsParsedIntoItsOwnFramesOnly) {
   EXPECT_EQ(before.frames_offered, after.frames_offered);
 }
 
-TEST_F(OpusDredReceive, AGapOffersTheMissingFramesOldestFirstAtPriorityTwo) {
+TEST_F(OpusDredReceive, AGapOffersExactlyTheFramesTheCarrierReachesOldestFirst) {
   const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
   for (size_t i = 0; i < 20; ++i) {
     std::vector<AudioDecoder::ParseResult> results = Parse(i);
     ASSERT_TRUE(Play(results[0]).has_value());
   }
-  // Packets 20, 21 and 22 are lost.
+  // Packets 20, 21 and 22 are lost; packet 23 carries the redundancy. What
+  // comes back is what a full parse of that same packet says it reaches.
+  const size_t expected = Coverable(23, 3);
   std::vector<AudioDecoder::ParseResult> results = Parse(23);
-  ASSERT_GE(results.size(), 3u) << "the packet and at least two recovered frames";
+  ASSERT_EQ(1 + expected, results.size());
   EXPECT_EQ(0, results[0].priority);
   EXPECT_EQ(packets_[23].timestamp, results[0].timestamp);
   uint32_t previous = 0;
@@ -774,7 +812,10 @@ TEST_F(OpusDredReceive, AGapOffersTheMissingFramesOldestFirstAtPriorityTwo) {
     }
     previous = results[i].timestamp;
   }
-  EXPECT_EQ(packets_[22].timestamp, previous) << "the newest lost frame is covered";
+  if (expected > 0) {
+    EXPECT_EQ(packets_[22].timestamp, previous)
+        << "the newest lost frame is covered";
+  }
   // Decoded in time order, then the packet itself.
   for (size_t i = 1; i < results.size(); ++i) {
     const auto decoded = Play(results[i]);
@@ -785,9 +826,24 @@ TEST_F(OpusDredReceive, AGapOffersTheMissingFramesOldestFirstAtPriorityTwo) {
   const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
   EXPECT_EQ(before.gaps + 1, after.gaps);
   EXPECT_EQ(before.missing_frames + 3, after.missing_frames);
-  EXPECT_EQ(before.frames_offered + (results.size() - 1), after.frames_offered);
-  EXPECT_EQ(before.frames_played + (results.size() - 1), after.frames_played);
-  EXPECT_GT(after.ms_played, before.ms_played);
+  EXPECT_EQ(before.frames_offered + expected, after.frames_offered);
+  EXPECT_EQ(before.frames_played + expected, after.frames_played);
+  if (expected > 0) {
+    EXPECT_GT(after.ms_played, before.ms_played);
+  }
+}
+
+TEST_F(OpusDredReceive, AnOutageOffersAtMostSixteenFrames) {
+  for (size_t i = 0; i < 20; ++i) {
+    std::vector<AudioDecoder::ParseResult> results = Parse(i);
+    ASSERT_TRUE(Play(results[0]).has_value());
+  }
+  // 40 packets lost (2.4 s): only what the carrier reaches, never more than
+  // one packet may offer whatever the packet time.
+  const size_t expected = Coverable(60, 40);
+  EXPECT_LE(expected, 16u);
+  std::vector<AudioDecoder::ParseResult> results = Parse(60);
+  EXPECT_EQ(1 + expected, results.size());
 }
 
 TEST_F(OpusDredReceive, AFrameDroppedUndecodedIsCountedAsLate) {
@@ -795,13 +851,14 @@ TEST_F(OpusDredReceive, AFrameDroppedUndecodedIsCountedAsLate) {
     std::vector<AudioDecoder::ParseResult> results = Parse(i);
     ASSERT_TRUE(Play(results[0]).has_value());
   }
+  const size_t carrier = CarrierThatCoversAll(20, 2);
+  const size_t lost = carrier - 20;
   const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
-  std::vector<AudioDecoder::ParseResult> results = Parse(22);  // 20, 21 lost
-  const size_t offered = results.size() - 1;
-  ASSERT_GE(offered, 1u);
+  std::vector<AudioDecoder::ParseResult> results = Parse(carrier);
+  ASSERT_EQ(1 + lost, results.size());
   results.clear();  // the jitter buffer threw them away
   const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
-  EXPECT_EQ(before.frames_late + offered, after.frames_late);
+  EXPECT_EQ(before.frames_late + lost, after.frames_late);
   EXPECT_EQ(before.frames_played, after.frames_played);
 }
 
@@ -810,15 +867,17 @@ TEST_F(OpusDredReceive, ARealPacketThatArrivesLateSupersedesTheRecoveredFrame) {
     std::vector<AudioDecoder::ParseResult> results = Parse(i);
     ASSERT_TRUE(Play(results[0]).has_value());
   }
+  const size_t carrier = CarrierThatCoversAll(20, 1);
+  const size_t lost = carrier - 20;
   const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
-  std::vector<AudioDecoder::ParseResult> results = Parse(21);  // 20 is missing
-  ASSERT_EQ(2u, results.size());
+  std::vector<AudioDecoder::ParseResult> results = Parse(carrier);
+  ASSERT_EQ(1 + lost, results.size());
   std::vector<AudioDecoder::ParseResult> late = Parse(20);  // it arrives
   ASSERT_EQ(1u, late.size());
   results.clear();
   const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
   EXPECT_EQ(before.frames_superseded + 1, after.frames_superseded);
-  EXPECT_EQ(before.frames_late, after.frames_late);
+  EXPECT_EQ(before.frames_late + (lost - 1), after.frames_late);
 }
 
 TEST_F(OpusDredReceive, WithTheReceiveSwitchOffNothingIsOffered) {
@@ -850,4 +909,44 @@ TEST_F(OpusDredReceive, ACorruptedRedundancyVersionLeavesConcealment) {
       Buffer(bad.bytes.data(), bad.bytes.size()), bad.timestamp);
   EXPECT_EQ(1u, results.size());
   ASSERT_TRUE(Play(results[0]).has_value());
+}
+
+TEST_F(OpusDredReceive, SwitchingTheReceiveSideOffAndOnStartsTheStreamAnew) {
+  for (size_t i = 0; i < 20; ++i) {
+    Parse(i);
+  }
+  qaudion::SetOpusDredReceive(false);
+  for (size_t i = 20; i < 40; ++i) {
+    EXPECT_EQ(1u, Parse(i).size());
+  }
+  qaudion::SetOpusDredReceive(true);
+  const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
+  // Twenty packets went by while it was off: the first packet afterwards is
+  // not a gap of twenty frames.
+  EXPECT_EQ(1u, Parse(40).size());
+  EXPECT_EQ(before.gaps, qaudion::OpusDredRx().gaps);
+  // Recovery works again from the next loss.
+  const size_t expected = Coverable(42, 1);
+  EXPECT_EQ(1 + expected, Parse(42).size());
+  EXPECT_EQ(before.gaps + 1, qaudion::OpusDredRx().gaps);
+}
+
+TEST_F(OpusDredReceive, ABackwardJumpOfTheTimestampBaseIsANewStream) {
+  for (size_t i = 0; i < 30; ++i) {
+    Parse(i);
+  }
+  const uint32_t back = 12u * 48000u;  // twelve seconds
+  const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
+  std::vector<AudioDecoder::ParseResult> first = decoder_->ParsePayload(
+      Buffer(packets_[30].bytes.data(), packets_[30].bytes.size()),
+      packets_[30].timestamp - back);
+  EXPECT_EQ(1u, first.size());
+  EXPECT_EQ(before.gaps, qaudion::OpusDredRx().gaps);
+  // Packet 31 is lost, 32 arrives on the new base: recovery is not stuck.
+  const size_t expected = Coverable(32, 1);
+  std::vector<AudioDecoder::ParseResult> second = decoder_->ParsePayload(
+      Buffer(packets_[32].bytes.data(), packets_[32].bytes.size()),
+      packets_[32].timestamp - back);
+  EXPECT_EQ(1 + expected, second.size());
+  EXPECT_EQ(before.gaps + 1, qaudion::OpusDredRx().gaps);
 }
