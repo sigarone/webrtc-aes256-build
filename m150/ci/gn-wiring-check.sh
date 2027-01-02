@@ -14,7 +14,8 @@
 #   3. the JNI file is in standalone_opus_jni, not in peerconnection_jni, and the codec is not a
 #      dependency of peerconnection_jni;
 #   4. the shipped shared library reaches standalone_opus_jni (so the 19 JNI exports are linked in);
-#   5. the four Java classes are sources of the public Java library, the three native classes of the
+#   5. the four Java classes are sources of peerconnection_java (the library the shipped Java archive is
+#      built from), the three native classes of the
 #      generated JNI header target.
 # exit: 0 ok | 1 a check failed | 2 usage / tooling problem
 set -eu
@@ -95,7 +96,7 @@ in_target() {
   esac
 }
 for f in StandaloneOpus StandaloneOpusDecoder StandaloneOpusEncoder StandaloneOpusException; do
-  in_target "$f.java" //sdk/android:libjingle_peerconnection_java
+  in_target "$f.java" //sdk/android:peerconnection_java
 done
 for f in StandaloneOpus StandaloneOpusDecoder StandaloneOpusEncoder; do
   in_target "$f.java" //sdk/android:generated_peerconnection_jni
