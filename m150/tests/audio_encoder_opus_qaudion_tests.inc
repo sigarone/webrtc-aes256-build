@@ -498,3 +498,356 @@ TEST(QaudionOpusRuntimeInfo, TheFirstDecoderOfTheProcessLogsTheLibraryAndTheKern
   EXPECT_EQ(WebRtcOpus_CpuArch(), std::stoi(m[6].str()));
   EXPECT_EQ(std::string(WebRtcOpus_CpuArchName(WebRtcOpus_CpuArch())), m[7].str());
 }
+
+// T24/T25 (deep redundancy, P25/P26): the real AudioEncoderOpusImpl with the
+// 60 ms / 32 kbps CBR wire policy, and the real AudioDecoderOpusImpl.
+//
+// T24: off by default; on, the encoder sends redundancy, no in-band FEC, the
+// loss hint at 10 % and packets of the same size; it can be switched on and off
+// in the middle of a call; out-of-range values are ignored.
+// T25: a stream without loss is parsed into the packets' own frames only; a gap
+// makes the decoder offer the missing frames from the next packet's
+// redundancy, oldest first, at priority 2, decodable one by one in time order;
+// a frame that is dropped undecoded is counted as late; the receive switch
+// turns it all off.
+class OpusDred : public ::testing::Test {
+ protected:
+  OpusDred()
+      : saved_units_(qaudion::OpusDredDuration()),
+        saved_receive_(qaudion::OpusDredReceive()),
+        saved_sw3_(qaudion::OpusLossPolicySw3()),
+        saved_floor_(qaudion::OpusMinPacketLossPercent()) {
+    qaudion::SetOpusDredDuration(0);
+    qaudion::SetOpusDredReceive(true);
+    qaudion::SetOpusLossPolicySw3(false);
+    qaudion::SetOpusMinPacketLossPercent(10);
+  }
+  ~OpusDred() override {
+    qaudion::SetOpusDredDuration(saved_units_);
+    qaudion::SetOpusDredReceive(saved_receive_);
+    qaudion::SetOpusLossPolicySw3(saved_sw3_);
+    qaudion::SetOpusMinPacketLossPercent(saved_floor_);
+  }
+
+  std::unique_ptr<AudioEncoderOpusImpl> MakeWireEncoder() {
+    AudioEncoderOpusConfig config;
+    config.frame_size_ms = 60;
+    config.sample_rate_hz = 48000;
+    config.num_channels = 1;
+    config.application = AudioEncoderOpusConfig::ApplicationMode::kVoip;
+    config.bitrate_bps = 32000;
+    config.cbr_enabled = true;
+    config.fec_enabled = true;  // what the SDP asks for
+    config.dtx_enabled = false;
+    config.supported_frame_lengths_ms.push_back(60);
+    return std::make_unique<AudioEncoderOpusImpl>(
+        CreateTestEnvironment({.time = &time_controller_}), std::move(config),
+        kDefaultOpusPayloadType);
+  }
+
+  struct Pkt {
+    std::vector<uint8_t> bytes;
+    uint32_t timestamp;
+  };
+
+  // Voiced-speech-like signal with pauses, 10 ms at a time.
+  std::vector<int16_t> NextBlock10ms() {
+    constexpr double kTwoPi = 6.283185307179586;
+    std::vector<int16_t> block(480);
+    for (int i = 0; i < 480; ++i) {
+      const double t = static_cast<double>(sample_pos_) / 48000.0;
+      phase_ += kTwoPi * (120.0 + 30.0 * std::sin(kTwoPi * 0.7 * t)) / 48000.0;
+      double s = 0;
+      for (int h = 1; h <= 20; ++h) {
+        s += std::sin(h * phase_) / h;
+      }
+      const double syl = std::fmod(t, 0.35) / 0.35;
+      const double level = syl < 0.75 ? std::sin(3.141592653589793 * syl / 0.75) : 0;
+      block[i] = static_cast<int16_t>(std::lround(5000.0 * level * s));
+      ++sample_pos_;
+    }
+    return block;
+  }
+
+  // Encodes `count` packets; returns them with their RTP timestamps.
+  std::vector<Pkt> EncodePackets(AudioEncoderOpusImpl& encoder, int count) {
+    std::vector<Pkt> packets;
+    Buffer encoded;
+    while (static_cast<int>(packets.size()) < count) {
+      const uint32_t packet_ts = rtp_timestamp_;
+      for (int block = 0; block < 6; ++block) {
+        const std::vector<int16_t> audio = NextBlock10ms();
+        encoded.Clear();
+        const AudioEncoder::EncodedInfo info = encoder.Encode(
+            rtp_timestamp_, std::span<const int16_t>(audio), &encoded);
+        rtp_timestamp_ += audio.size();
+        if (info.encoded_bytes > 0) {
+          Pkt p;
+          p.bytes.assign(encoded.data(), encoded.data() + encoded.size());
+          p.timestamp = packet_ts;
+          packets.push_back(std::move(p));
+        }
+      }
+    }
+    return packets;
+  }
+
+  static int RedundancyBytesOf(const Pkt& p) {
+    OpusDredProbe probe;
+    return probe.RedundancyBytes(p.bytes.data(), p.bytes.size());
+  }
+
+  GlobalSimulatedTimeController time_controller_{
+      Timestamp::Micros(kInitialTimeUs)};
+
+ private:
+  const int saved_units_;
+  const bool saved_receive_;
+  const bool saved_sw3_;
+  const int saved_floor_;
+  uint32_t rtp_timestamp_ = 0;
+  int64_t sample_pos_ = 0;
+  double phase_ = 0;
+};
+
+TEST_F(OpusDred, IsOffByDefaultAndSendsNothingExtra) {
+  ASSERT_EQ(0, qaudion::OpusDredDuration());
+  const uint64_t before = qaudion::OpusDredTx().packets;
+  auto encoder = MakeWireEncoder();
+  const std::vector<Pkt> packets = EncodePackets(*encoder, 20);
+  for (const Pkt& p : packets) {
+    EXPECT_EQ(240u, p.bytes.size());
+    EXPECT_EQ(0, RedundancyBytesOf(p));
+  }
+  EXPECT_EQ(before, qaudion::OpusDredTx().packets);
+  // The in-band FEC the SDP asked for stays what it was.
+  EXPECT_FLOAT_EQ(0.1f, encoder->packet_loss_rate());
+}
+
+TEST_F(OpusDred, OnItSendsRedundancyWithoutFecAtHintTen) {
+  if (WebRtcOpus_DredCompiled() != 1) {
+    GTEST_SKIP() << "libopus without DRED";
+  }
+  qaudion::SetOpusLossPolicySw3(true);  // must not matter while DRED is on
+  qaudion::SetOpusDredDuration(100);
+  const qaudion::OpusDredTxTotals before = qaudion::OpusDredTx();
+  auto encoder = MakeWireEncoder();
+  EXPECT_FLOAT_EQ(0.1f, encoder->packet_loss_rate());
+  const std::vector<Pkt> packets = EncodePackets(*encoder, 40);
+  int with = 0;
+  for (size_t i = 0; i < packets.size(); ++i) {
+    EXPECT_EQ(240u, packets[i].bytes.size());
+    if (i >= 5 && RedundancyBytesOf(packets[i]) > 0) {
+      ++with;
+    }
+  }
+  EXPECT_GE(with, 30) << "of 35 packets after the start";
+  for (int mode = 0; mode < 3; ++mode) {
+    EXPECT_EQ(0, encoder->qaudion_tx_lbrr(mode)) << "never with in-band FEC";
+  }
+  EXPECT_FLOAT_EQ(0.1f, encoder->packet_loss_rate());
+  const qaudion::OpusDredTxTotals after = qaudion::OpusDredTx();
+  EXPECT_EQ(40u, after.packets - before.packets);
+  EXPECT_GE(after.packets_with_redundancy - before.packets_with_redundancy, 30u);
+  EXPECT_GT(after.redundancy_bytes, before.redundancy_bytes);
+}
+
+TEST_F(OpusDred, ItCanBeSwitchedOnAndOffInTheMiddleOfACall) {
+  if (WebRtcOpus_DredCompiled() != 1) {
+    GTEST_SKIP() << "libopus without DRED";
+  }
+  auto encoder = MakeWireEncoder();
+  EncodePackets(*encoder, 10);
+  qaudion::SetOpusDredDuration(100);
+  const std::vector<Pkt> on = EncodePackets(*encoder, 20);
+  int with_on = 0;
+  for (size_t i = 3; i < on.size(); ++i) {
+    EXPECT_EQ(240u, on[i].bytes.size());
+    with_on += RedundancyBytesOf(on[i]) > 0 ? 1 : 0;
+  }
+  EXPECT_GE(with_on, 14);
+  qaudion::SetOpusDredDuration(0);
+  const std::vector<Pkt> off = EncodePackets(*encoder, 10);
+  for (size_t i = 1; i < off.size(); ++i) {
+    EXPECT_EQ(240u, off[i].bytes.size());
+    EXPECT_EQ(0, RedundancyBytesOf(off[i]));
+  }
+}
+
+TEST_F(OpusDred, OutOfRangeValuesAreIgnored) {
+  qaudion::SetOpusDredDuration(40);
+  qaudion::SetOpusDredDuration(101);
+  EXPECT_EQ(40, qaudion::OpusDredDuration());
+  qaudion::SetOpusDredDuration(-1);
+  EXPECT_EQ(40, qaudion::OpusDredDuration());
+  const uint32_t generation = qaudion::TuningGeneration();
+  qaudion::SetOpusDredDuration(40);  // same value: no change to pick up
+  EXPECT_EQ(generation, qaudion::TuningGeneration());
+  qaudion::SetOpusDredDuration(0);
+  EXPECT_NE(generation, qaudion::TuningGeneration());
+}
+
+TEST_F(OpusDred, TheStatsLineCarriesTheKernelAndTheCounters) {
+  auto encoder = MakeWireEncoder();  // makes sure the build info was recorded
+  const std::string line = qaudion::OpusDredStats();
+  printf("T24 sample: %s\n", line.c_str());
+  const std::regex shape(
+      "dred_compiled=([01]) lib=libopus [0-9.]+ arch=(-?[0-9]) "
+      "kernel=([a-z0-9.]+) tx_units=[0-9]+ rx_enabled=[01] "
+      "tx_packets=[0-9]+ tx_with=[0-9]+ tx_bytes=[0-9]+ rx_gaps=[0-9]+ "
+      "rx_missing=[0-9]+ rx_carriers=[0-9]+ rx_offered=[0-9]+ "
+      "rx_played=[0-9]+ rx_late=[0-9]+ rx_superseded=[0-9]+ "
+      "rx_ms_played=[0-9]+ rx_errors=[0-9]+");
+  std::smatch m;
+  ASSERT_TRUE(std::regex_match(line, m, shape)) << line;
+  EXPECT_EQ(WebRtcOpus_DredCompiled() == 1, m[1].str() == "1");
+  EXPECT_EQ(std::string(WebRtcOpus_CpuArchName(WebRtcOpus_CpuArch())),
+            m[3].str());
+}
+
+// T25
+class OpusDredReceive : public OpusDred {
+ protected:
+  // A DRED stream of `count` packets and a decoder for it.
+  void SetUp() override {
+    if (WebRtcOpus_DredCompiled() != 1) {
+      GTEST_SKIP() << "libopus without DRED";
+    }
+    qaudion::SetOpusDredDuration(100);
+    auto encoder = MakeWireEncoder();
+    packets_ = EncodePackets(*encoder, 60);
+    qaudion::SetOpusDredDuration(0);
+    decoder_ = std::make_unique<AudioDecoderOpusImpl>(field_trials_, 1, 48000);
+  }
+
+  std::vector<AudioDecoder::ParseResult> Parse(size_t index) {
+    return decoder_->ParsePayload(
+        Buffer(packets_[index].bytes.data(), packets_[index].bytes.size()),
+        packets_[index].timestamp);
+  }
+
+  // Decodes a frame as the jitter buffer would.
+  static std::optional<AudioDecoder::EncodedAudioFrame::DecodeResult> Play(
+      AudioDecoder::ParseResult& result) {
+    std::vector<int16_t> pcm(result.frame->Duration());
+    return result.frame->Decode(pcm);
+  }
+
+  std::vector<Pkt> packets_;
+  FieldTrials field_trials_ = CreateTestFieldTrials("");
+  std::unique_ptr<AudioDecoderOpusImpl> decoder_;
+};
+
+TEST_F(OpusDredReceive, AStreamWithoutLossIsParsedIntoItsOwnFramesOnly) {
+  const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
+  for (size_t i = 0; i < 30; ++i) {
+    std::vector<AudioDecoder::ParseResult> results = Parse(i);
+    ASSERT_EQ(1u, results.size());
+    EXPECT_EQ(0, results[0].priority);
+    ASSERT_TRUE(Play(results[0]).has_value());
+  }
+  const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
+  EXPECT_EQ(before.gaps, after.gaps);
+  EXPECT_EQ(before.frames_offered, after.frames_offered);
+}
+
+TEST_F(OpusDredReceive, AGapOffersTheMissingFramesOldestFirstAtPriorityTwo) {
+  const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
+  for (size_t i = 0; i < 20; ++i) {
+    std::vector<AudioDecoder::ParseResult> results = Parse(i);
+    ASSERT_TRUE(Play(results[0]).has_value());
+  }
+  // Packets 20, 21 and 22 are lost.
+  std::vector<AudioDecoder::ParseResult> results = Parse(23);
+  ASSERT_GE(results.size(), 3u) << "the packet and at least two recovered frames";
+  EXPECT_EQ(0, results[0].priority);
+  EXPECT_EQ(packets_[23].timestamp, results[0].timestamp);
+  uint32_t previous = 0;
+  for (size_t i = 1; i < results.size(); ++i) {
+    EXPECT_EQ(2, results[i].priority);
+    EXPECT_EQ(2880u, results[i].frame->Duration());
+    EXPECT_FALSE(results[i].frame->IsDtxPacket());
+    EXPECT_LT(results[i].timestamp, packets_[23].timestamp);
+    EXPECT_GE(results[i].timestamp, packets_[20].timestamp);
+    if (i > 1) {
+      EXPECT_EQ(previous + 2880u, results[i].timestamp);
+    }
+    previous = results[i].timestamp;
+  }
+  EXPECT_EQ(packets_[22].timestamp, previous) << "the newest lost frame is covered";
+  // Decoded in time order, then the packet itself.
+  for (size_t i = 1; i < results.size(); ++i) {
+    const auto decoded = Play(results[i]);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(2880u, decoded->num_decoded_samples);
+  }
+  ASSERT_TRUE(Play(results[0]).has_value());
+  const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
+  EXPECT_EQ(before.gaps + 1, after.gaps);
+  EXPECT_EQ(before.missing_frames + 3, after.missing_frames);
+  EXPECT_EQ(before.frames_offered + (results.size() - 1), after.frames_offered);
+  EXPECT_EQ(before.frames_played + (results.size() - 1), after.frames_played);
+  EXPECT_GT(after.ms_played, before.ms_played);
+}
+
+TEST_F(OpusDredReceive, AFrameDroppedUndecodedIsCountedAsLate) {
+  for (size_t i = 0; i < 20; ++i) {
+    std::vector<AudioDecoder::ParseResult> results = Parse(i);
+    ASSERT_TRUE(Play(results[0]).has_value());
+  }
+  const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
+  std::vector<AudioDecoder::ParseResult> results = Parse(22);  // 20, 21 lost
+  const size_t offered = results.size() - 1;
+  ASSERT_GE(offered, 1u);
+  results.clear();  // the jitter buffer threw them away
+  const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
+  EXPECT_EQ(before.frames_late + offered, after.frames_late);
+  EXPECT_EQ(before.frames_played, after.frames_played);
+}
+
+TEST_F(OpusDredReceive, ARealPacketThatArrivesLateSupersedesTheRecoveredFrame) {
+  for (size_t i = 0; i < 20; ++i) {
+    std::vector<AudioDecoder::ParseResult> results = Parse(i);
+    ASSERT_TRUE(Play(results[0]).has_value());
+  }
+  const qaudion::OpusDredRxTotals before = qaudion::OpusDredRx();
+  std::vector<AudioDecoder::ParseResult> results = Parse(21);  // 20 is missing
+  ASSERT_EQ(2u, results.size());
+  std::vector<AudioDecoder::ParseResult> late = Parse(20);  // it arrives
+  ASSERT_EQ(1u, late.size());
+  results.clear();
+  const qaudion::OpusDredRxTotals after = qaudion::OpusDredRx();
+  EXPECT_EQ(before.frames_superseded + 1, after.frames_superseded);
+  EXPECT_EQ(before.frames_late, after.frames_late);
+}
+
+TEST_F(OpusDredReceive, WithTheReceiveSwitchOffNothingIsOffered) {
+  qaudion::SetOpusDredReceive(false);
+  for (size_t i = 0; i < 20; ++i) {
+    Parse(i);
+  }
+  std::vector<AudioDecoder::ParseResult> results = Parse(23);
+  EXPECT_EQ(1u, results.size());
+}
+
+TEST_F(OpusDredReceive, ACorruptedRedundancyVersionLeavesConcealment) {
+  // The version byte follows the 'D' of the extension, near the end of the
+  // padding: a different version must be ignored by the library.
+  Pkt bad = packets_[23];
+  bool changed = false;
+  for (size_t k = bad.bytes.size() - 1; k-- > 0;) {
+    if (bad.bytes[k] == 'D' && bad.bytes[k + 1] == kOpusDredFormatVersion) {
+      bad.bytes[k + 1] = kOpusDredFormatVersion + 1;
+      changed = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(changed);
+  for (size_t i = 0; i < 20; ++i) {
+    Parse(i);
+  }
+  std::vector<AudioDecoder::ParseResult> results = decoder_->ParsePayload(
+      Buffer(bad.bytes.data(), bad.bytes.size()), bad.timestamp);
+  EXPECT_EQ(1u, results.size());
+  ASSERT_TRUE(Play(results[0]).has_value());
+}
