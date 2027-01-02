@@ -18,6 +18,10 @@
 # v1.6.1 BUILD.gn changes and local fixes, PACKAGE_VERSION); P4a builds on it.
 third_party P4c-opus-161-chromium.patch
 third_party P4a-opus-dnn-osce-build.patch
+#
+# P24: Opus deep redundancy (DRED): the eight DRED sources and ENABLE_DRED in the opus target
+# (off until the encoder is asked for it), and -O3 for the dot-product kernel source set. Builds on P4a.
+third_party P24-opus-dred-build.patch
 . P4b-opus-deep-plc-osce.patch
 . P4d-opus-version-report.patch
 . P5-opus-fec-floor-complexity.patch
@@ -80,6 +84,17 @@ third_party P4a-opus-dnn-osce-build.patch
 # CameraEnumerationAndroid.setCaptureFramerateFloor. Touches only
 # sdk/android/api/org/webrtc/CameraEnumerationAndroid.java; no other patch of the series does.
 . P23-camera-framerate-floor.patch
+#
+# P25: Opus deep redundancy, send side: qaudion::SetOpusDredDuration (off by default) with the Java and
+# ObjC setters, encoder wiring (redundancy on, in-band FEC off, loss hint 10 % while on), counters and
+# log lines, and the recovery core opus_dred_recovery.{h,cc}. Touches qaudion_tuning.{h,cc}, the opus
+# encoder and wrapper, audio_coding/BUILD.gn and the factory bindings.
+. P25-opus-dred-send.patch
+#
+# P26: Opus deep redundancy, receive side: AudioDecoderOpusImpl offers the frames a gap lost, from the
+# redundancy of the next packet, at priority 2; NetEq keeps them out of the arrival statistics.
+# Builds on P25.
+. P26-opus-dred-receive.patch
 #
 #
 # Upstream fixes (U-*): one patch per upstream commit, applied after P1-P15. The
