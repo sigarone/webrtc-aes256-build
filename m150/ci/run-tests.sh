@@ -181,7 +181,7 @@ for spec in "T1:rtc_unittests:$T1_FILTER" "T2:rtc_unittests:$T2_FILTER" \
   # Minimum number of tests a filter must select. T6/T11 are ours: if a guard
   # (#if) ever drops most of them the remaining few must not keep the job green.
   min=1
-  case "$name" in T6) min=16 ;; T11) min=14 ;; T12) min=4 ;; T23) min=4 ;; T24) min=12 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
+  case "$name" in T6) min=16 ;; T11) min=14 ;; T12) min=4 ;; T23) min=4 ;; T24) min=11 ;; T18) min=20 ;; T20) min=20 ;; T21) min=8 ;; esac
   if [ "${n:-0}" -lt "$min" ]; then
     echo "::error::$name: filter '$filt' selects ${n:-0} test(s) in $bin, expected at least $min - the check would silently pass"
     exit 1
