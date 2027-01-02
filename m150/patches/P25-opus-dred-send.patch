@@ -825,7 +825,7 @@ index 4b3ff70..dc34439 100644
 +  const int arch = WebRtcOpus_CpuArch();
 +  const char* kernel = WebRtcOpus_CpuArchName(arch);
 +  const char* library = WebRtcOpus_LibraryVersion();
-+  qaudion::SetOpusDredBuildInfo(WebRtcOpus_DredCompiled() == 1, arch, kernel,
++  webrtc::qaudion::SetOpusDredBuildInfo(WebRtcOpus_DredCompiled() == 1, arch, kernel,
 +                                library);
 +  RTC_LOG(LS_WARNING) << "opus-dred-init dred_compiled="
 +                      << WebRtcOpus_DredCompiled() << " lib=" << library
