@@ -4,6 +4,11 @@ name: test-windows-ci
 #   - m150/ci/link-smoke.py validate_flags against the real build-flags.json
 #     shape and a list of hostile path / library values (include-dir escapes,
 #     "//", "..", drive letters, a leading "-" "+" "/" "@")
+#   - m150/ci/package-windows.py: the companion labels, the objects taken from a
+#     target's GN output directory, the merge with a stand-in for lib.exe, the
+#     guards, main() on a synthetic tree, and the wiring in build-m150-windows.yml
+#     (one COMPANION_TARGETS list, built and packaged; every library target the
+#     series adds is a companion or declared to be in webrtc.lib already)
 #   - the "publish=true only from main" step of build-m150-windows.yml (precheck)
 #   - the "release is exactly the 6 expected files" step of build-m150-windows.yml
 #     (publish)
@@ -16,6 +21,7 @@ on:
   pull_request:
     paths:
       - 'm150/ci/link-smoke.py'
+      - 'm150/ci/package-windows.py'
       - 'm150/ci/gen-build-flags.py'
       - 'm150/ci/test-windows-ci.py'
       - 'm150/ci/test-gates-windows.sh'
@@ -26,6 +32,7 @@ on:
     branches: [main]
     paths:
       - 'm150/ci/link-smoke.py'
+      - 'm150/ci/package-windows.py'
       - 'm150/ci/gen-build-flags.py'
       - 'm150/ci/test-windows-ci.py'
       - 'm150/ci/test-gates-windows.sh'
@@ -49,5 +56,5 @@ jobs:
       - name: Run the tests
         run: python3 m150/ci/test-windows-ci.py
 
-      - name: Run the windows gate self-test (G14 fails closed)
+      - name: Run the windows gate self-test (G3 and G14 fail closed)
         run: bash m150/ci/test-gates-windows.sh

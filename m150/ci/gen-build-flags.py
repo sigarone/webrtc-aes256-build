@@ -259,6 +259,12 @@ def main():
             "default_libs": default_libs,
             "compiler_rt_builtins": builtins,
             "linker": "lld-link (Chromium package)",
+            # A static library cannot carry a link-time optimisation of its own (no
+            # ThinLTO here: see build-m150-windows.yml), so the optimising part of the
+            # link is the consumer's: drop unused functions and fold identical code.
+            # lld-link turns both on unless /DEBUG is given; the contract states them
+            # so a consumer that links with /DEBUG or /OPT:NOREF knows what it gives up.
+            "opt_flags": ["/OPT:REF", "/OPT:ICF"],
             "libcxx_note":
                 "libcxx.lib carries the libc++ runtime objects (the GN source_set that "
                 "executables normally get from build/config:common_deps); webrtc.lib "

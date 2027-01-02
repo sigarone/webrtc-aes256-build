@@ -35,6 +35,26 @@ name: build-webrtc-windows-m150-hardened
 #                                            and only when build, test AND
 #                                            link-smoke are green
 #
+# What the library carries: webrtc.lib is the `webrtc` target with complete_static_lib, i.e.
+# exactly what `webrtc` depends on. Code of the series that sits in a library target
+# nothing under `webrtc` depends on (the frame cryptor, the presealed audio relay, the
+# stand-alone Opus codec - the phone SDK targets pull those in) would be missing, so the
+# build job lists such targets ONCE (COMPANION_TARGETS), builds them next to `webrtc` and
+# hands the same list to m150/ci/package-windows.py, which merges every object each of
+# them produced. A new library target in the series is added to that one list; the
+# gates (G3, G14) then prove its code is in the shipped file.
+#
+# Whole-program optimisation (ThinLTO) is NOT enabled here, unlike the phone builds:
+# there the link step (shared library / framework) runs the LTO backend, and a static
+# library only carries bitcode. The Windows product is a static library that a consumer
+# links with lld-link (the pinned compiler package of build-flags.json), so bitcode
+# objects would push the backend to the consumer, and they would also blind the gates
+# (G1-G4, G6, G8, G11, G14 read the native objects of the archive; the bitcode strings
+# are not byte-searchable) and have to pass through the MSVC lib.exe that merges the
+# companions, which does not index bitcode symbols. The build job therefore reports the
+# optimisation settings of the real GN build (step "Report the optimisation settings"),
+# and build-flags.json carries the optimising link flags the consumer is to use.
+#
 # No cache on purpose: the pinned checkout (gclient src + toolchains) is tens
 # of GB, far above the 10 GB per-repo Actions cache limit, so sync (~17 min)
 # runs every time.
@@ -128,6 +148,9 @@ jobs:
         shell: bash
     env:
       WORKDIR: C:/w
+      # GN labels of the library targets that `webrtc` does not depend on and the shipped
+      # library must carry anyway: built with it, merged by package-windows.py.
+      COMPANION_TARGETS: "api/crypto:frame_crypto_transformer api/crypto:presealed_audio_relay modules/audio_coding:opus_standalone"
       # Never let a depot_tools wrapper self-update past the pin in sync.sh.
       DEPOT_TOOLS_UPDATE: "0"
       # Use the runner's own Visual Studio 2022 (headers + libs of the MSVC
@@ -182,12 +205,29 @@ jobs:
           echo "GN_ARGS=$GN_ARGS" >> "$GITHUB_ENV"
           cat out/win-x64/args.gn
           cmd //c "gn.bat gen out/win-x64"
-          # The stand-alone codec (modules/audio_coding:opus_standalone) is not a
-          # dependency of the `webrtc` target (on the phones the SDK targets pull it in),
-          # so it is built here next to it and merged into webrtc.lib in the staging
-          # step; a build that fails to compile it fails this step.
-          cmd //c "autoninja.bat -C out/win-x64 webrtc api/crypto:frame_crypto_transformer modules/audio_coding:opus_standalone"
+          # The companion targets (COMPANION_TARGETS: the frame cryptor, the presealed audio
+          # relay, the stand-alone codec) are not dependencies of the `webrtc` target (on the
+          # phones the SDK targets pull them in), so they are built here next to it and
+          # merged into webrtc.lib in the staging step; a build that fails to compile one of
+          # them fails this step. The variable is a constant of this file, never an input.
+          cmd //c "autoninja.bat -C out/win-x64 webrtc $COMPANION_TARGETS"
           ls -l out/win-x64/obj/webrtc.lib
+
+      - name: Report the optimisation settings of this build (information only)
+        working-directory: C:/w/src
+        run: |
+          set -u
+          export PATH="$(cygpath -u "$WORKDIR")/depot_tools:$PATH"
+          # What the compile and the link really use here (the phone builds print the same
+          # from gn). Never a gate: a query that fails prints nothing and the step goes on.
+          for a in use_thin_lto thin_lto_link_opt_level optimize_for_size is_official_build symbol_level use_lld; do
+            cmd //c "gn.bat args out/win-x64 --list=$a --short" 2>/dev/null | head -1 || true
+          done
+          for t in //modules/audio_processing:audio_processing //modules/audio_coding:webrtc_opus //third_party/opus:opus //api/crypto:presealed_audio_relay //third_party/boringssl:boringssl; do
+            echo "- $t: $(cmd //c "gn.bat desc out/win-x64 $t cflags" 2>/dev/null | tr -s ' \r\n' '\n\n\n' | grep -E -- '^(/O[0-9a-z]|-O[0-9sz]|/Gy|/Gw|/GL|-flto|-ffunction-sections|-fdata-sections|/Ob[0-9])' | sort -u | tr '\n' ' ')" || true
+          done
+          echo "- linker flags of the consumer (build-flags.json link.opt_flags): see the file; lld-link folds identical code and drops unused functions at the consumer's link"
+          exit 0
 
       - name: Build the libc++ runtime objects (webrtc.lib does not carry them)
         working-directory: C:/w/src
@@ -203,15 +243,13 @@ jobs:
         run: |
           set -euo pipefail
           py=python; command -v python3 >/dev/null 2>&1 && py=python3
-          # The object of the stand-alone codec: exactly one, found by name (GN's object
-          # path depends on where the source sits relative to the target). Without it the
-          # header would ship without a body; G14 checks the symbols as well.
-          std_obj=$(cd "$WORKDIR/src/out/win-x64" && find obj -path '*audio_coding*' -name 'opus_standalone.obj' | LC_ALL=C sort)
-          if [ "$(printf '%s\n' "$std_obj" | grep -c .)" -ne 1 ]; then
-            echo "::error::expected exactly one opus_standalone.obj under obj/*audio_coding*, found: ${std_obj:-none}"
-            exit 1
-          fi
-          "$py" ctrl/m150/ci/package-windows.py "$WORKDIR/src" "$WORKDIR/src/out/win-x64" stage out --libcxx obj/api/crypto/frame_crypto_transformer/frame_crypto_transformer.obj "$std_obj"
+          # Every object of every companion target goes into webrtc.lib (package-windows.py
+          # refuses a companion that produced no object); G3 and G14 check the symbols and
+          # the log lines as well, so a header or a log line without a body fails the gates.
+          args=()
+          for t in $COMPANION_TARGETS; do args+=(--companion "$t"); done
+          if [ "${#args[@]}" -eq 0 ]; then echo "::error::COMPANION_TARGETS is empty"; exit 1; fi
+          "$py" ctrl/m150/ci/package-windows.py "$WORKDIR/src" "$WORKDIR/src/out/win-x64" stage out --libcxx "${args[@]}"
 
       - name: Gate G1-G14 (windows)
         run: |

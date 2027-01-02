@@ -165,6 +165,13 @@ gate_ok G2
 # sw3 policy is in the encoder.
 # 'Q-AUDION opus-enc lib=' (P4d, the line per encoder with the libopus version and
 # the CPU kernel family libopus selected) proves the run-time report is in the binary.
+# All eight lines have a meaning on every platform. On windows webrtc.lib is the
+# `webrtc` target and what it depends on; the lines whose code sits in a target
+# nothing under `webrtc` depends on - 'frame-replay' and 'strict-frames'
+# (frame_crypto_transformer) and 'presealed-relay' (presealed_audio_relay) - are in
+# the library only because m150/ci/package-windows.py merges the objects of the
+# companion targets listed in the workflow (COMPANION_TARGETS). A library built
+# without that merge fails here.
 # ---------------------------------------------------------------------------
 echo "::group::G3: Q-AUDION self-check lines"
 for lit in 'Q-AUDION dtls' 'Q-AUDION opus-dec' 'Q-AUDION opus-enc' 'Q-AUDION frame-replay' 'Q-AUDION presealed-relay' 'Q-AUDION strict-frames' 'Q-AUDION opus-plp' 'Q-AUDION opus-enc lib='; do

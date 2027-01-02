@@ -80,6 +80,9 @@ ALLOWED_FLAG_PREFIXES = ("/std:", "-std=", "-fmsc-version=", "-m64", "-m32", "-m
 # ":" = no drive letter or NTFS stream, no backslash, no space, no quote).
 SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*")
 LIB_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.lib")   # one segment: a file name, never a path
+# The optimising link options build-flags.json may hand to the linker: exactly these two,
+# compared as whole strings (any other token is refused, whatever it looks like).
+OPT_FLAGS_ALLOWED = ("/OPT:REF", "/OPT:ICF")
 
 
 def plain_segments(segments):
@@ -148,6 +151,13 @@ def validate_flags(flags):
     for i in flags["compile"]["include_dirs"]:
         if not is_include_dir(i):
             bad.append(("include dir", i))
+    opt = flags["link"].get("opt_flags", [])
+    if not isinstance(opt, list):
+        bad.append(("link opt_flags", opt))
+    else:
+        for f in opt:
+            if f not in OPT_FLAGS_ALLOWED:
+                bad.append(("link opt flag", f))
     if bad:
         die("build-flags.json carries tokens that are not plain compile/link options: %r" % (bad[:8],))
     safe_rel(flags["compile"]["header_root"], "compile.header_root")
@@ -232,7 +242,11 @@ def main():
     libs = [os.path.join(art, l) for l in flags["link"]["static_libs"]]
     libs += flags["link"]["system_libs"]
     libs += [builtins]
-    cmd = [link, "/nologo", "/OUT:" + exe, "/MACHINE:X64", "/SUBSYSTEM:CONSOLE", obj] + libs
+    # The optimising link options of the contract (older files carry none): the consumer
+    # links with them, so the smoke proves the library links with dead-function removal
+    # and identical-code folding on.
+    cmd = [link, "/nologo", "/OUT:" + exe, "/MACHINE:X64", "/SUBSYSTEM:CONSOLE"] \
+        + flags["link"].get("opt_flags", []) + [obj] + libs
     for dl in flags["link"]["default_libs"]:
         cmd.append("/DEFAULTLIB:" + dl)
     r = run(cmd)
