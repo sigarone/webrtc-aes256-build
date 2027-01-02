@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <list>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -26,6 +27,7 @@
 
 using webrtc::OpusDredProbe;
 using webrtc::OpusDredRecovery;
+using webrtc::EvictOldestRecoveredFrame;
 using webrtc::RecoveredFramesToKeep;
 using webrtc::kRecoveredFramesMaxPerPacket;
 using webrtc::kRecoveredFramesReserveSlots;
@@ -521,6 +523,111 @@ void TestInsertionPlan() {
   }
 }
 
+// The packet buffer as PacketBuffer::InsertPacket treats it, with the same
+// eviction rule (EvictOldestRecoveredFrame is the code the buffer uses).
+struct Slot {
+  uint32_t ts;
+  int level;  // 0 real, 1 in-band FEC, 2 recovered
+};
+struct FullModel {
+  size_t cap;
+  std::list<Slot> buf;
+  int flushes = 0;
+  int evicted = 0;
+  explicit FullModel(size_t c) : cap(c) {}
+  size_t Free() const { return cap > buf.size() ? cap - buf.size() : 0; }
+  void Insert(Slot s) {
+    if (buf.size() >= cap) {
+      if (s.level >= 2) return;  // dropped, never evicts, never flushes
+      if (EvictOldestRecoveredFrame(buf, [](const Slot& x) { return x.level; })) {
+        ++evicted;
+      } else {
+        buf.clear();
+        ++flushes;
+      }
+    }
+    auto it = buf.begin();  // ordered by time, like the real buffer
+    while (it != buf.end() && it->ts < s.ts) ++it;
+    buf.insert(it, s);
+  }
+  void Pull() {  // playout takes the oldest
+    if (!buf.empty()) buf.pop_front();
+  }
+  std::vector<uint32_t> Real() const {
+    std::vector<uint32_t> v;
+    for (const Slot& x : buf) if (x.level < 2) v.push_back(x.ts);
+    return v;
+  }
+  size_t Recovered() const {
+    size_t n = 0;
+    for (const Slot& x : buf) if (x.level >= 2) ++n;
+    return n;
+  }
+};
+
+void TestEvictionRule() {
+  std::printf("real packets evict recovered frames before anything is flushed\n");
+  // The case from the review: cap 17, 8 packets buffered, 6 lost, the carrier
+  // goes in with 6 recovered frames (15 held), then 3 real packets arrive
+  // before the next playout.
+  {
+    FullModel m(17);
+    uint32_t ts = 0;
+    for (int i = 0; i < 8; ++i) m.Insert({ts++, 0});
+    ts += 6;  // six lost
+    m.Insert({ts++, 0});  // the carrier
+    const size_t keep = RecoveredFramesToKeep(
+        6, m.Free(), webrtc::kRecoveredFramesReserveSlots,
+        kRecoveredFramesMaxPerPacket);
+    CHECK(keep == 6);
+    for (size_t i = 0; i < keep; ++i) m.Insert({8 + static_cast<uint32_t>(i), 2});
+    CHECK(m.buf.size() == 15);
+    for (int i = 0; i < 3; ++i) m.Insert({ts++, 0});
+    CHECK(m.flushes == 0);
+    CHECK(m.evicted == 1);
+    CHECK(m.buf.size() == 17);
+    CHECK(m.Real().size() == 8 + 1 + 3);  // nothing real was lost
+  }
+  // Random sequences of real arrivals, losses, carriers and playout pulls:
+  // a twin that never receives recovered frames flushes exactly when the
+  // buffer with them does (never earlier, never later), and holds the same
+  // real packets at all times.
+  Rng rng(2027);
+  for (int run = 0; run < 400; ++run) {
+    const size_t cap = 3 + rng.Next() % 20;
+    FullModel m(cap), twin(cap);
+    uint32_t ts = 0;
+    for (int step = 0; step < 300; ++step) {
+      const uint32_t what = rng.Next() % 10;
+      if (what < 5) {  // a real packet
+        m.Insert({ts, 0});
+        twin.Insert({ts, 0});
+        ++ts;
+      } else if (what < 7) {  // playout pulls one: a real packet leaves both
+        const bool front_is_recovered = !m.buf.empty() && m.buf.front().level >= 2;
+        m.Pull();
+        if (!front_is_recovered) twin.Pull();
+      } else {  // a loss and then a carrier
+        const uint32_t lost = 1 + rng.Next() % 20;
+        const uint32_t first_lost = ts;
+        ts += lost;
+        m.Insert({ts, 0});
+        twin.Insert({ts, 0});
+        ++ts;
+        const size_t playable = rng.Next() % (lost + 1);
+        const size_t keep = RecoveredFramesToKeep(
+            playable, m.Free(), webrtc::kRecoveredFramesReserveSlots,
+            kRecoveredFramesMaxPerPacket);
+        for (size_t i = 0; i < keep; ++i) {
+          m.Insert({first_lost + static_cast<uint32_t>(lost - keep + i), 2});
+        }
+      }
+      CHECK(m.flushes == twin.flushes);
+      CHECK(m.Real() == twin.Real());
+    }
+  }
+}
+
 void TestStaleState() {
   std::printf("stale position: switch off and on, backward jump, reorder\n");
   const Stream& s = OnStream();
@@ -927,6 +1034,7 @@ int main(int argc, char** argv) {
   TestBurst(960, 0.4);
   TestOutage();
   TestInsertionPlan();
+  TestEvictionRule();
   TestStaleState();
   TestHostileInput();
   TestUnknownVersion();

@@ -924,10 +924,10 @@ index 58e4818..4ca88e7 100644
   *
 diff --git a/modules/audio_coding/neteq/recovered_frame_budget.h b/modules/audio_coding/neteq/recovered_frame_budget.h
 new file mode 100644
-index 0000000..35d24e8
+index 0000000..00256d3
 --- /dev/null
 +++ b/modules/audio_coding/neteq/recovered_frame_budget.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,68 @@
 +/*
 + *  Copyright (c) 2027 The WebRTC project authors. All Rights Reserved.
 + *
@@ -974,6 +974,24 @@ index 0000000..35d24e8
 +constexpr size_t kRecoveredFramesMaxPerPacket = 16;
 +// Packet buffer slots kept free for real packets when frames are inserted.
 +constexpr size_t kRecoveredFramesReserveSlots = 2;
++
++// A real packet (or an in-band FEC frame) that meets a full packet buffer must
++// not cause a flush that would not have happened without the recovered frames:
++// it evicts the oldest recovered frame (codec level 2 or more) of the buffer
++// instead and is inserted. Returns false when the buffer holds none, and the
++// caller then flushes exactly as it always did. `level_of` gives the codec
++// level of an element. O(size of the buffer), no allocation. The buffer is
++// ordered by time, so the first match is the oldest.
++template <typename List, typename LevelOf>
++bool EvictOldestRecoveredFrame(List& buffer, LevelOf level_of) {
++  for (auto it = buffer.begin(); it != buffer.end(); ++it) {
++    if (level_of(*it) >= 2) {
++      buffer.erase(it);  // the frame's destructor counts it as late
++      return true;
++    }
++  }
++  return false;
++}
 +
 +}  // namespace webrtc
 +

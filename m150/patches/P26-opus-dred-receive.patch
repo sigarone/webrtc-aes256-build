@@ -33,6 +33,10 @@ kept for real packets, and at most 16, the newest ones (they end where the
 real audio of the packet begins). A full packet buffer is flushed by the next
 insertion, real packets included, so recovered frames never fill it. Frames
 not inserted are counted as late by the decoder. PacketBuffer gets FreeSlots().
+A real or in-band FEC packet that meets a full buffer evicts the oldest recovered
+frame instead of flushing (flush only when the buffer holds none, as before), so
+the presence of recovered frames never makes a flush happen earlier; a recovered
+frame meeting a full buffer is dropped.
 
 The decoder drops the position of the recovery when the receive switch
 changes, so the first packet after it is turned back on is the start of a
@@ -344,10 +348,43 @@ index 3b5f764..339623c 100644
      RTC_DCHECK(decoder_database_->GetDecoderInfo(*current_rtp_payload_type_))
          << "Payload type " << static_cast<int>(*current_rtp_payload_type_)
 diff --git a/modules/audio_coding/neteq/packet_buffer.cc b/modules/audio_coding/neteq/packet_buffer.cc
-index 65f2604..a5897de 100644
+index 65f2604..6ba9a0c 100644
 --- a/modules/audio_coding/neteq/packet_buffer.cc
 +++ b/modules/audio_coding/neteq/packet_buffer.cc
-@@ -273,6 +273,11 @@ bool PacketBuffer::ContainsDtxOrCngPacket(
+@@ -26,6 +26,7 @@
+ #include "api/neteq/tick_timer.h"
+ #include "modules/audio_coding/neteq/decoder_database.h"
+ #include "modules/audio_coding/neteq/packet.h"
++#include "modules/audio_coding/neteq/recovered_frame_budget.h"
+ #include "modules/audio_coding/neteq/statistics_calculator.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
+@@ -94,9 +95,21 @@ int PacketBuffer::InsertPacket(Packet&& packet) {
+ 
+   if (buffer_.size() >= max_number_of_packets_) {
+     // Buffer is full.
+-    Flush();
+-    return_val = kFlushed;
+-    RTC_LOG(LS_WARNING) << "Packet buffer flushed.";
++    if (packet.priority.codec_level >= 2) {
++      // A frame re-created from redundancy never evicts anything and never
++      // causes a flush: it is dropped (the decoder counts it as late).
++      return return_val;
++    }
++    // A real packet or an in-band FEC frame makes room by evicting the oldest
++    // recovered frame, so that the recovered frames never make a flush happen
++    // earlier than it would without them. With none in the buffer this is the
++    // flush it always was.
++    if (!EvictOldestRecoveredFrame(
++            buffer_, [](const Packet& p) { return p.priority.codec_level; })) {
++      Flush();
++      return_val = kFlushed;
++      RTC_LOG(LS_WARNING) << "Packet buffer flushed.";
++    }
+   }
+ 
+   // Get an iterator pointing to the place in the buffer where the new packet
+@@ -273,6 +286,11 @@ bool PacketBuffer::ContainsDtxOrCngPacket(
  }
  
  void PacketBuffer::LogPacketDiscarded(int codec_level) {
