@@ -838,11 +838,11 @@ TEST_F(OpusDredReceive, AnOutageOffersAtMostSixteenFrames) {
     std::vector<AudioDecoder::ParseResult> results = Parse(i);
     ASSERT_TRUE(Play(results[0]).has_value());
   }
-  // 40 packets lost (2.4 s): only what the carrier reaches, never more than
+  // 39 packets lost (2.3 s; the stream has 60 packets): only what the carrier reaches, never more than
   // one packet may offer whatever the packet time.
-  const size_t expected = Coverable(60, 40);
+  const size_t expected = Coverable(59, 39);
   EXPECT_LE(expected, 16u);
-  std::vector<AudioDecoder::ParseResult> results = Parse(60);
+  std::vector<AudioDecoder::ParseResult> results = Parse(59);
   EXPECT_EQ(1 + expected, results.size());
 }
 
