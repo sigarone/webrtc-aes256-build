@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """package-windows.py - stage the Windows x64 M150 artifacts.
 
-usage: package-windows.py <webrtc_src> <build_dir> <stage_dir> <out_dir> [--libcxx] [extra.obj ...]
+usage: package-windows.py <webrtc_src> <build_dir> <stage_dir> <out_dir> [--libcxx]
+                          [--companion <gn-label> ...]
 
   <webrtc_src>  the patched checkout (headers are taken from it)
   <build_dir>   the GN output dir, e.g. <src>/out/win-x64 (holds obj/webrtc.lib)
@@ -18,13 +19,23 @@ usage: package-windows.py <webrtc_src> <build_dir> <stage_dir> <out_dir> [--libc
                 (and its llvm-libc-shared dep) into libcxx.lib and adds the
                 libc++ headers + __config_site to webrtc-headers.zip.
                 The caller must have built that GN target in <build_dir>.
+  --companion   a GN label (dir:name or //dir:name) of a library target that the
+                `webrtc` target does not depend on, but that the shipped library
+                must carry. Repeatable. The workflow lists the labels once
+                (COMPANION_TARGETS), builds them next to `webrtc` and passes the
+                same list here. Every object the target produced
+                (obj/<dir>/<name>/*.obj) is merged into webrtc.lib, unless the
+                library already holds it. A label that produced no object, or
+                an object that looks like test code, stops the packaging.
 
 webrtc.lib is the `webrtc` rtc_static_library (complete_static_lib = true: it
-already contains BoringSSL, Opus, abseil, libyuv, ... - one file to link).
-The `webrtc` target does NOT depend on api/crypto:frame_crypto_transformer
-(P1/P3 code, only pulled in by the Android/iOS SDK targets), so that library
-is passed as an object file [extra] (relative to <build_dir>; its .lib is a thin archive, which lib.exe cannot read) and merged into
-webrtc.lib with the MSVC lib.exe.
+already contains BoringSSL, Opus, abseil, libyuv, ... - one file to link) and
+therefore exactly the objects of the targets the `webrtc` target depends on.
+Code of the series that lives in a target nothing under `webrtc` depends on (the
+frame cryptor, the presealed audio relay, the stand-alone Opus codec: on the
+phones the SDK targets pull them in) is not in it; those targets are the
+companions. Their own .lib files are thin archives, which lib.exe cannot read,
+so their object files are merged, with the MSVC lib.exe.
 The header tree is the public include set a native client needs: WebRTC's own
 api/, rtc_base/, modules/, ... plus abseil, libyuv and BoringSSL headers.
 No absolute paths, timestamps or runner data are written into the archive.
@@ -51,6 +62,92 @@ LIBCXX_REQUIRED_OBJS = ["string.obj", "locale.obj", "ios.obj", "thread.obj",
 LIBCXX_HEADER_DIR = "third_party/libc++/src/include"
 LIBCXX_CONFIG_DIR = "buildtools/third_party/libc++"
 LIBCXX_CONFIG_FILES = ["__config_site", "__assertion_handler"]
+
+
+# A GN label of a companion target: [//]<dir>:<name>, plain segments only (the label
+# comes from the workflow file, but it ends up in a path below <build_dir>/obj).
+SEG = r"[A-Za-z0-9_][A-Za-z0-9_.+-]*"
+COMPANION_RE = re.compile(r"(?://)?(%s(?:/%s)*):(%s)" % (SEG, SEG, SEG))
+# Objects that must never ride along in the shipped library: test, mock-support and
+# fuzzer code. GN puts an object at obj/<dir>/<target>/<source>.obj, so the check is
+# on the path segments and on the file name.
+TESTISH_SEGMENTS = {"test", "testing", "fuzzers", "fuzz"}
+TESTISH_NAME_RE = re.compile(r"(unittest|_test\.obj$|^test_|fuzzer)")
+
+
+def parse_companion(label):
+    m = COMPANION_RE.fullmatch(label)
+    if not m or any(p in ("..", ".") for p in m.group(1).split("/")):
+        print("::error::package-windows: not a GN label of the form dir:name: %r" % label, file=sys.stderr)
+        sys.exit(1)
+    return m.group(1), m.group(2)
+
+
+def companion_objects(build, label):
+    """The object files GN built for one target, as paths relative to <build>
+    (forward slashes, sorted). GN writes the objects of //dir:name to
+    obj/dir/name/<source>.obj, one flat directory per target, and both the
+    frame cryptor and the stand-alone codec of the Windows build show it."""
+    d, name = parse_companion(label)
+    rel_dir = "obj/" + d + "/" + name
+    top = os.path.join(build, *rel_dir.split("/"))
+    found = []
+    if os.path.isdir(top):
+        found = sorted(f for f in os.listdir(top) if f.endswith(".obj") and os.path.isfile(os.path.join(top, f)))
+    if not found:
+        print("::error::package-windows: no object under %s for %s - was the target built in %s "
+              "(autoninja ... %s)?" % (rel_dir, label, build, d + ":" + name), file=sys.stderr)
+        sys.exit(1)
+    objs = []
+    for f in found:
+        rel = rel_dir + "/" + f
+        if TESTISH_NAME_RE.search(f) or TESTISH_SEGMENTS & set(rel.split("/")[:-1]):
+            print("::error::package-windows: %s looks like test code, it does not go into the library" % rel,
+                  file=sys.stderr)
+            sys.exit(1)
+        objs.append(rel)
+    return objs
+
+
+def member_keys(names):
+    """Every path suffix of every archive member name ('a/b/c.obj' -> 'a/b/c.obj',
+    'b/c.obj', 'c.obj'), so that a relative object path is found whether lib.exe
+    stored the path as given, an absolute one or only the file name."""
+    keys = set()
+    for n in names:
+        parts = n.replace("\\", "/").split("/")
+        for i in range(len(parts)):
+            keys.add("/".join(parts[i:]).lower())
+    return keys
+
+
+def list_members(lib_exe, lib):
+    """Member names of an archive (lib.exe /LIST), or None when the tool cannot
+    list it. Used to skip an object the library already holds and for the report
+    of what the library leaves out: never a reason to fail the packaging."""
+    try:
+        r = subprocess.run([lib_exe, "/nologo", "/LIST", lib], capture_output=True, text=True, errors="replace")
+    except OSError:
+        return None
+    if r.returncode != 0:
+        return None
+    return [l.strip() for l in r.stdout.splitlines() if l.strip()]
+
+
+def built_objects(build):
+    """Every object file under <build>/obj (relative, forward slashes), except the
+    libc++ runtime, which ships as its own library."""
+    skip = tuple(d + "/" for d in LIBCXX_OBJ_DIRS)
+    out = []
+    top = os.path.join(build, "obj")
+    for dp, dn, fn in os.walk(top):
+        dn.sort()
+        for f in sorted(fn):
+            if f.endswith(".obj"):
+                rel = os.path.relpath(os.path.join(dp, f), build).replace(os.sep, "/")
+                if not rel.startswith(skip):
+                    out.append(rel)
+    return out
 
 
 def msvc_lib_exe():
@@ -186,27 +283,105 @@ def close_headers(src, files):
     return sorted(have)
 
 
+def merge_companions(build, lib, labels):
+    """Merge the objects of the companion targets into a copy of <lib>; returns the
+    path of the library to ship. Every object that is already a member of <lib> is
+    left out (it would only be a second definition of the same symbols)."""
+    lib_exe = msvc_lib_exe()
+    members = list_members(lib_exe, lib)
+    keys = member_keys(members) if members else None
+    if keys is None:
+        print("package-windows: note: lib.exe could not list %s; every companion object is merged" % lib)
+    todo, present, seen = [], [], set()
+    for label in labels:
+        got = companion_objects(build, label)
+        print("package-windows: companion %s: %d object(s): %s" % (label, len(got), ", ".join(os.path.basename(g) for g in got)))
+        for rel in got:
+            if rel in seen:
+                continue
+            seen.add(rel)
+            (present if keys is not None and rel.lower() in keys else todo).append(rel)
+    if present:
+        print("package-windows: %d companion object(s) are already in the library, not merged again: %s"
+              % (len(present), ", ".join(present)))
+    if todo:
+        merged = os.path.join(build, "obj", "webrtc-merged.lib")
+        rsp = os.path.join(build, "obj", "webrtc-merged.rsp")
+        with open(rsp, "w", encoding="utf-8") as f:
+            for item in [lib] + [os.path.join(build, *t.split("/")) for t in todo]:
+                f.write('"%s"\n' % item)
+        subprocess.run([lib_exe, "/nologo", "/OUT:" + merged, "@" + rsp], check=True)
+        if os.path.getsize(merged) <= os.path.getsize(lib):
+            print("::error::package-windows: the merged library (%d bytes) is not larger than webrtc.lib (%d bytes)"
+                  % (os.path.getsize(merged), os.path.getsize(lib)), file=sys.stderr)
+            sys.exit(1)
+        print("package-windows: merged %d companion object(s) into webrtc.lib: %s" % (len(todo), ", ".join(todo)))
+        lib = merged
+    report_left_out(build, lib_exe, lib, todo + present)
+    return lib
+
+
+def report_left_out(build, lib_exe, lib, companions):
+    """Information only: the objects GN built under obj/ that the shipped library does
+    not hold (a library the `webrtc` target does not reach and that nobody listed as a
+    companion). The gates decide what must be in the library; this line says what
+    else was left out, so a new target of the series shows up in the log of the run
+    that first builds it."""
+    members = list_members(lib_exe, lib)
+    if not members or len(members) < 1000:
+        print("package-windows: note: the merged library could not be listed, no report of left-out objects")
+        return
+    keys = member_keys(members)
+    built = built_objects(build)
+    left = [o for o in built if o.lower() not in keys]
+    if built and len(left) * 2 > len(built):
+        print("package-windows: note: the archive member names carry no build path, no report of left-out objects")
+        return
+    print("package-windows: %d of %d object(s) built under obj/ are not members of the shipped library%s"
+          % (len(left), len(built), "" if not left else ":"))
+    for o in left[:60]:
+        print("  - " + o)
+    if len(left) > 60:
+        print("  ... and %d more" % (len(left) - 60))
+
+
+def parse_args(argv):
+    """(positional, want_libcxx, companions) or None on a usage error."""
+    pos, companions, want_libcxx = [], [], False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--libcxx":
+            want_libcxx = True
+        elif a == "--companion":
+            if i + 1 >= len(argv):
+                return None
+            companions.append(argv[i + 1])
+            i += 1
+        elif a.startswith("--"):
+            return None
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) != 4:
+        return None
+    return pos, want_libcxx, companions
+
+
 def main():
-    want_libcxx = "--libcxx" in sys.argv
-    argv = [a for a in sys.argv[1:] if a != "--libcxx"]
-    if len(argv) < 4:
+    parsed = parse_args(sys.argv[1:])
+    if parsed is None:
         print(__doc__, file=sys.stderr)
         return 2
-    src, build, stage, out = argv[0:4]
-    extras = [os.path.join(build, e) for e in argv[4:]]
+    (src, build, stage, out), want_libcxx, companions = parsed
+    for c in companions:
+        parse_companion(c)
     lib = os.path.join(build, "obj", "webrtc.lib")
     if not os.path.isfile(lib) or os.path.getsize(lib) < 10_000_000:
         print("::error::package-windows: %s missing or implausibly small" % lib, file=sys.stderr)
         return 1
-    if extras:
-        for e in extras:
-            if not os.path.isfile(e):
-                print("::error::package-windows: extra library %s missing" % e, file=sys.stderr)
-                return 1
-        merged = os.path.join(build, "obj", "webrtc-merged.lib")
-        cmd = [msvc_lib_exe(), "/nologo"]
-        subprocess.run(cmd + ["/OUT:" + merged, lib] + extras, check=True)
-        lib = merged
+    if companions:
+        lib = merge_companions(build, lib, companions)
     cxx_lib = None
     if want_libcxx:
         objs = libcxx_objects(build)

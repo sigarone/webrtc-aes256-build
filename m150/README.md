@@ -33,7 +33,7 @@ m150/ci/kat2inc.py          <- shared frame-crypto KAT (sha256-pinned) -> api/cr
 m150/kat/group-calls-v2-frame-crypto.json <- the KAT file (byte-identical copy; desktop, Android and iOS pin the same hash)
 m150/ci/apply-tests.py       <- adds the Q-Audion unit tests (T6, T11) to a patched checkout (not part of the shipped series)
 m150/tests/                  <- T6 (qaudion_tuning_unittest.cc) and T11 (ssl_stream_adapter_strict_tests.inc)
-m150/ci/package-windows.py   <- Windows: webrtc.lib, libcxx.lib, webrtc-headers.zip (public headers + libc++ headers)
+m150/ci/package-windows.py   <- Windows: webrtc.lib (the `webrtc` target plus the objects of the companion targets listed in the workflow, COMPANION_TARGETS), libcxx.lib, webrtc-headers.zip (public headers + libc++ headers)
 m150/ci/collect-build-flags.sh, gen-build-flags.py <- Windows: build-flags.json from the real GN build
 m150/smoke/consumer.cc, m150/ci/link-smoke.py <- Windows: out-of-tree consumer compiled and linked from the release files only
 m150/ios/reclaim-disk.sh
