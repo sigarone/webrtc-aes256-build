@@ -62,14 +62,15 @@ desc //sdk/android:standalone_opus_jni sources | grep -q 'src/jni/pc/standalone_
 if desc //sdk/android:peerconnection_jni sources | grep -q 'standalone_opus'; then
   fail "standalone_opus.cc is still a source of peerconnection_jni (it may not depend on the poisonous codec)"
 fi
-# reaches <from> <to>: 0 when gn prints a path, 1 when it says there is none. A gn that fails, or prints
+# reaches <from> <to>: 0 when gn prints a path, 1 when it says there is none (gn words this as
+# "No non-data paths found" or "No paths found"). A gn that fails, or prints
 # anything else, fails the check (it must never pass by default).
 reaches() {
   rp_out=$("$GN" path "$OUT" "$1" "$2" 2>&1) || fail "gn path $1 $2 itself failed: $rp_out"
   case $rp_out in
-    *"No paths found"*) return 1 ;;
+    *"No paths found"*|*"No non-data paths found"*) return 1 ;;
     *//*) return 0 ;;
-    *) fail "gn path $1 $2 printed neither a path nor 'No paths found': $rp_out" ;;
+    *) fail "gn path $1 $2 printed neither a path nor a 'no paths found' line: $rp_out" ;;
   esac
 }
 if reaches //sdk/android:peerconnection_jni //modules/audio_coding:opus_standalone; then
